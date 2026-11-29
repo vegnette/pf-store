@@ -47,6 +47,14 @@ const ORDER_STATUS_LABELS = {
 // При изменении products.json обновите значения здесь и задеплойте Worker.
 const BASE_PRICES = { 1: 1500, 2: 1800, 3: 1500, 4: 1800, 5: 4500 };
 
+// Товары, добавленные менеджером из мини-приложения, лежат в KV
+// отдельно от статического products.json на GitHub Pages.
+const PRODUCT_CATEGORIES = ['watches', 'headphones', 'glasses', 'accessories'];
+const MAX_PRODUCT_IMAGES = 6;
+const MAX_MEDIA_BYTES = 2.5 * 1024 * 1024;
+// KV хранит значение до 25 МБ, поэтому видео ограничиваем 20 МБ.
+const MAX_VIDEO_BYTES = 20 * 1024 * 1024;
+
 // Защита от спама: один новый заказ на покупателя за 90 секунд.
 const NEW_ORDER_COOLDOWN_MS = 90 * 1000;
 
@@ -63,7 +71,12 @@ function isTestOrder(order) {
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { ...CORS, 'Content-Type': 'application/json; charset=utf-8' }
+    headers: {
+      ...CORS,
+      'Content-Type': 'application/json; charset=utf-8',
+      // Правки и новый каталог должны быть видны сразу, без кеша браузера.
+      'Cache-Control': 'no-store'
+    }
   });
 }
 
@@ -398,6 +411,174 @@ async function getProductOverrides(env) {
   return Object.fromEntries(values.filter(([, value]) => value && typeof value === 'object'));
 }
 
+// --- ТОВАРЫ, ДОБАВЛЕННЫЕ МЕНЕДЖЕРОМ, И ФОТО В KV ---
+
+function customKey(productId) {
+  return `custom:${productId}`;
+}
+
+function mediaKey(mediaId) {
+  return `media:${mediaId}`;
+}
+
+// Полный список товаров, созданных из мини-приложения. Наличие берём из
+// stock:<id>, чтобы правки в панели применялись и к ним.
+async function getCustomProducts(env) {
+  const list = await env.ORDERS_KV.list({ prefix: 'custom:' });
+  const items = await Promise.all(list.keys.map(async key => {
+    const product = await env.ORDERS_KV.get(key.name, 'json');
+    if (!product || typeof product !== 'object') return null;
+
+    const stockRaw = await env.ORDERS_KV.get(stockKey(product.id));
+    const stock = Number(stockRaw);
+    return {
+      ...product,
+      stock: Number.isFinite(stock) ? stock : Number(product.stock) || 0
+    };
+  }));
+
+  return items.filter(Boolean);
+}
+
+// Новые товары получают ID от 1001, чтобы не пересекаться с базовым
+// каталогом (1–5) и будущими товарами из products.json.
+async function nextCustomId(env) {
+  const list = await env.ORDERS_KV.list({ prefix: 'custom:' });
+  let max = 1000;
+
+  list.keys.forEach(key => {
+    const id = Number(key.name.slice(7));
+    if (Number.isFinite(id) && id > max) max = id;
+  });
+
+  return max + 1;
+}
+
+function base64ToBytes(value) {
+  const raw = String(value || '').replace(/^data:[^;]+;base64,/, '');
+  const binary = atob(raw);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+// Тип определяем по сигнатуре файла, а не по словам клиента.
+function detectImageMime(bytes) {
+  if (!bytes || bytes.length < 12) return '';
+  if (bytes[0] === 0xFF && bytes[1] === 0xD8 && bytes[2] === 0xFF) return 'image/jpeg';
+  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4E && bytes[3] === 0x47) return 'image/png';
+  if (
+    bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+    bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
+  ) return 'image/webp';
+  return '';
+}
+
+function detectVideoMime(bytes) {
+  if (!bytes || bytes.length < 12) return '';
+  // MP4 / MOV: ...ftyp<brand>
+  if (bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70) {
+    const brand = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]);
+    return brand === 'qt  ' ? 'video/quicktime' : 'video/mp4';
+  }
+  // WebM: EBML-заголовок.
+  if (bytes[0] === 0x1A && bytes[1] === 0x45 && bytes[2] === 0xDF && bytes[3] === 0xA3) {
+    return 'video/webm';
+  }
+  return '';
+}
+
+function mediaIdFromUrl(value) {
+  try {
+    const url = new URL(String(value));
+    const match = url.pathname.match(/^\/media\/([0-9a-f-]{36})$/i);
+    return match ? match[1] : null;
+  } catch (error) {
+    return null;
+  }
+}
+
+// Фото и видео товара: отдаём из KV с годовалым кешем.
+// Для видео поддерживаем Range, иначе Safari на iPhone не начнёт воспроизведение.
+async function serveMedia(request, env, ctx, mediaId) {
+  if (!/^[0-9a-f-]{36}$/i.test(mediaId)) {
+    return new Response('Not found', { status: 404, headers: CORS });
+  }
+
+  const rangeHeader = request.headers.get('range') || '';
+  const cacheKey = new Request(new URL(request.url).toString(), { method: 'GET' });
+  const cache = typeof caches !== 'undefined' ? caches.default : null;
+  const cacheable = !rangeHeader;
+
+  if (cache && cacheable) {
+    try {
+      const hit = await cache.match(cacheKey);
+      if (hit) return hit;
+    } catch (error) {
+      // кеш недоступен — просто читаем KV
+    }
+  }
+
+  const stored = await env.ORDERS_KV.getWithMetadata(mediaKey(mediaId), 'arrayBuffer');
+  const bytes = stored?.value;
+  if (!bytes) {
+    return new Response('Not found', { status: 404, headers: CORS });
+  }
+
+  const total = bytes.byteLength ?? bytes.length;
+  const baseHeaders = {
+    ...CORS,
+    'Content-Type': stored?.metadata?.contentType || 'application/octet-stream',
+    'Cache-Control': 'public, max-age=31536000, immutable',
+    'X-Content-Type-Options': 'nosniff',
+    'Accept-Ranges': 'bytes'
+  };
+
+  if (rangeHeader) {
+    const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+
+    if (match) {
+      let start = match[1] === '' ? null : Number(match[1]);
+      let end = match[2] === '' ? null : Number(match[2]);
+
+      if (start === null && end !== null) {
+        start = Math.max(0, total - end);
+        end = total - 1;
+      }
+      if (start !== null && end === null) end = total - 1;
+      if (start === null) start = 0;
+
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= total) {
+        return new Response(null, {
+          status: 416,
+          headers: { ...baseHeaders, 'Content-Range': `bytes */${total}` }
+        });
+      }
+
+      end = Math.min(end, total - 1);
+      const chunk = typeof bytes.slice === 'function' ? bytes.slice(start, end + 1) : bytes;
+
+      return new Response(chunk, {
+        status: 206,
+        headers: {
+          ...baseHeaders,
+          'Content-Range': `bytes ${start}-${end}/${total}`,
+          'Content-Length': String(end - start + 1)
+        }
+      });
+    }
+  }
+
+  const headers = { ...baseHeaders, 'Content-Length': String(total) };
+  const response = new Response(bytes, { headers });
+
+  if (cache && cacheable && typeof ctx?.waitUntil === 'function') {
+    ctx.waitUntil(cache.put(cacheKey, response.clone()).catch(() => {}));
+  }
+
+  return response;
+}
+
 // --- ИЗБРАННОЕ, УВЕДОМЛЕНИЯ О ЦЕНЕ И КАРТОЧКА КЛИЕНТА ---
 
 function favoritesKey(userId) {
@@ -562,14 +743,25 @@ async function validateOrderPricing(env, order) {
   let mismatch = false;
   let hasQtyDiscount = false;
 
-  order.items = order.items.map(item => {
+  order.items = await Promise.all(order.items.map(async item => {
     const id = String(item.id);
     const qty = Math.max(1, Math.min(999, Math.round(Number(item.qty) || 1)));
     const clientPrice = Math.round(Number(item.price) || 0);
     const override = overrides[id];
-    const expected = override && Number.isFinite(Number(override.price))
+
+    let expected = override && Number.isFinite(Number(override.price))
       ? Number(override.price)
-      : BASE_PRICES[id];
+      : null;
+
+    if (expected === null) {
+      // Товары, добавленные менеджером, живут в custom:<id>.
+      const custom = await env.ORDERS_KV.get(customKey(id), 'json');
+      if (custom && Number.isFinite(Number(custom.price))) expected = Number(custom.price);
+    }
+
+    if (expected === null && Number.isFinite(Number(BASE_PRICES[id]))) {
+      expected = Number(BASE_PRICES[id]);
+    }
 
     if (!Number.isFinite(expected)) {
       subtotal += clientPrice * qty;
@@ -580,7 +772,7 @@ async function validateOrderPricing(env, order) {
     if (qty >= 2) hasQtyDiscount = true;
     subtotal += expected * qty;
     return { ...item, qty, price: expected };
-  });
+  }));
 
   const qtyDiscount = hasQtyDiscount ? Math.round(subtotal * 0.05) : 0;
   const promoPercent = Math.max(0, Math.min(5, Number(order.promoPercent) || 0));
@@ -732,7 +924,7 @@ async function handleTelegramUpdate(env, update) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: CORS });
     }
@@ -764,6 +956,18 @@ export default {
       if (!env.REPORT_KEY || key !== env.REPORT_KEY) return json({ error: 'forbidden' }, 403);
       await sendDailyReport(env);
       return json({ ok: true });
+    }
+
+    // Каталог товаров, созданных менеджером. Публичный, как и products.json.
+    if (url.pathname === '/catalog' && request.method === 'GET') {
+      const custom = await getCustomProducts(env);
+      custom.sort((a, b) => Number(a.id) - Number(b.id));
+      return json({ products: custom });
+    }
+
+    // Фото товара из KV: /media/<uuid>. Отдаём с длинным кешем.
+    if (url.pathname.startsWith('/media/') && request.method === 'GET') {
+      return serveMedia(request, env, ctx, url.pathname.slice('/media/'.length));
     }
 
     if (request.method === 'GET') {
@@ -876,6 +1080,127 @@ export default {
       return json({ stock, notified });
     }
 
+    // Новый товар из мини-приложения: фото сохраняем в KV и отдаём через /media/.
+    if (body.type === 'product-create') {
+      if (!manager) return json({ error: 'manager_only' }, 403);
+
+      const title = String(body.title || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+      const price = Math.round(Number(body.price));
+      const oldPrice = Math.round(Number(body.oldPrice) || 0);
+      const stock = Math.max(0, Math.min(999, Math.round(Number(body.stock) || 0)));
+      const desc = String(body.desc || '').trim().slice(0, 4000);
+      const category = PRODUCT_CATEGORIES.includes(body.category) ? body.category : 'accessories';
+      const rawImages = Array.isArray(body.images) ? body.images.slice(0, MAX_PRODUCT_IMAGES) : [];
+
+      if (title.length < 2) return json({ error: 'invalid_title' }, 400);
+      if (!Number.isFinite(price) || price <= 0 || price > 1000000) {
+        return json({ error: 'invalid_price' }, 400);
+      }
+      if (!Number.isFinite(oldPrice) || oldPrice < 0 || oldPrice > 1000000) {
+        return json({ error: 'invalid_old_price' }, 400);
+      }
+      if (!rawImages.length) return json({ error: 'images_required' }, 400);
+
+      const origin = new URL(request.url).origin;
+
+      // Сначала проверяем все файлы и только потом пишем в KV, чтобы при
+      // ошибке не оставлять «осиротевшие» фото и видео.
+      const preparedImages = rawImages.map(raw => {
+        try {
+          const bytes = base64ToBytes(raw);
+          return { bytes, contentType: detectImageMime(bytes) };
+        } catch (error) {
+          return { bytes: null, contentType: '' };
+        }
+      });
+
+      if (preparedImages.some(item => !item.contentType)) {
+        return json({ error: 'invalid_image' }, 400);
+      }
+      if (preparedImages.some(item => item.bytes.length > MAX_MEDIA_BYTES)) {
+        return json({ error: 'image_too_large' }, 400);
+      }
+
+      let preparedVideo = null;
+      if (typeof body.video === 'string' && body.video.trim()) {
+        let bytes;
+        try {
+          bytes = base64ToBytes(body.video);
+        } catch (error) {
+          return json({ error: 'invalid_video' }, 400);
+        }
+
+        const contentType = detectVideoMime(bytes);
+        if (!contentType) return json({ error: 'invalid_video' }, 400);
+        if (bytes.length > MAX_VIDEO_BYTES) return json({ error: 'video_too_large' }, 400);
+        preparedVideo = { bytes, contentType };
+      }
+
+      const images = [];
+      for (const item of preparedImages) {
+        const mediaId = crypto.randomUUID();
+        await env.ORDERS_KV.put(mediaKey(mediaId), item.bytes, { metadata: { contentType: item.contentType } });
+        images.push(`${origin}/media/${mediaId}`);
+      }
+
+      // Видео необязательно: короткий ролик с телефона.
+      let video = '';
+      if (preparedVideo) {
+        const mediaId = crypto.randomUUID();
+        await env.ORDERS_KV.put(mediaKey(mediaId), preparedVideo.bytes, { metadata: { contentType: preparedVideo.contentType } });
+        video = `${origin}/media/${mediaId}`;
+      }
+
+      const id = await nextCustomId(env);
+      const now = new Date().toISOString();
+      const product = {
+        id,
+        category,
+        title,
+        price,
+        oldPrice,
+        stock,
+        desc,
+        images,
+        video,
+        badges: ['new'],
+        gift_desc: '',
+        custom: true,
+        createdAt: now,
+        updatedAt: now,
+        createdBy: user.username || user.first_name || 'manager'
+      };
+
+      await env.ORDERS_KV.put(customKey(id), JSON.stringify(product));
+      await env.ORDERS_KV.put(stockKey(id), String(stock));
+
+      return json({ product });
+    }
+
+    // Удаление товара, созданного из мини-приложения.
+    if (body.type === 'product-delete') {
+      if (!manager) return json({ error: 'manager_only' }, 403);
+
+      const productId = String(body.productId || '').trim();
+      const custom = await env.ORDERS_KV.get(customKey(productId), 'json');
+      if (!custom) return json({ error: 'not_found' }, 404);
+
+      const images = Array.isArray(custom.images) ? custom.images : [];
+      await Promise.all(images.map(async image => {
+        const mediaId = mediaIdFromUrl(image);
+        if (mediaId) await env.ORDERS_KV.delete(mediaKey(mediaId));
+      }));
+
+      const videoMediaId = mediaIdFromUrl(custom.video || '');
+      if (videoMediaId) await env.ORDERS_KV.delete(mediaKey(videoMediaId));
+
+      await env.ORDERS_KV.delete(customKey(productId));
+      await env.ORDERS_KV.delete(stockKey(productId));
+      await env.ORDERS_KV.delete(productKey(productId));
+
+      return json({ ok: true });
+    }
+
     // Ручная правка названия, цены, старой цены, наличия и описания товара.
     if (body.type === 'product') {
       if (!manager) return json({ error: 'manager_only' }, 403);
@@ -897,17 +1222,48 @@ export default {
         return json({ error: 'invalid_old_price' }, 400);
       }
 
+      const now = new Date().toISOString();
+      const author = user.username || user.first_name || 'manager';
+
+      // Товар, созданный из мини-приложения, правим прямо в custom:<id>,
+      // а не через наложение правки на products.json.
+      const custom = await env.ORDERS_KV.get(customKey(productId), 'json');
+      if (custom) {
+        const previousPrice = Number(custom.price) > 0 ? Number(custom.price) : price;
+        const updated = {
+          ...custom,
+          title,
+          price,
+          oldPrice,
+          desc,
+          updatedAt: now,
+          updatedBy: author
+        };
+
+        if (PRODUCT_CATEGORIES.includes(body.category)) updated.category = body.category;
+
+        await env.ORDERS_KV.put(customKey(productId), JSON.stringify(updated));
+        await env.ORDERS_KV.put(stockKey(productId), String(stock));
+
+        const backInStock = stock > 0 && Number.isFinite(previousStock) && previousStock <= 0;
+        const notified = backInStock
+          ? await notifyWatchers(env, productId, title, price)
+          : 0;
+        const priceDropNotified = await notifyFavoriters(env, productId, title, previousPrice, price);
+
+        return json({ product: { ...updated, stock }, notified, priceDropNotified });
+      }
+
       const previous = await env.ORDERS_KV.get(productKey(productId), 'json');
       const previousPrice = Number(previous?.price) > 0 ? Number(previous.price) : BASE_PRICES[productId];
 
-      const now = new Date().toISOString();
       const product = {
         title,
         price,
         oldPrice,
         desc,
         updatedAt: now,
-        updatedBy: user.username || user.first_name || 'manager'
+        updatedBy: author
       };
 
       await env.ORDERS_KV.put(productKey(productId), JSON.stringify(product));

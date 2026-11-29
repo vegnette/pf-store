@@ -36,6 +36,8 @@ const CATEGORY_LABELS = {
 
 const NO_PHOTO = './images/no-photo.svg';
 const SORT_MODES = ['popular', 'price-asc', 'price-desc', 'discount', 'new'];
+const MAX_PRODUCT_PHOTOS = 6;
+const MAX_VIDEO_UPLOAD_BYTES = 20 * 1024 * 1024;
 
 // Напоминание о незавершённом заказе
 const CART_SNAPSHOT_KEY = 'pf_cart_snapshot';
@@ -1502,6 +1504,9 @@ function closeModal(target) {
 
   el.classList.remove('active');
   el.setAttribute('aria-hidden', 'true');
+  if (el.id === 'productModal') {
+    el.querySelectorAll('video').forEach(video => video.pause());
+  }
   const index = modalStack.indexOf(el);
   if (index !== -1) modalStack.splice(index, 1);
 
@@ -2729,6 +2734,10 @@ async function loadProducts() {
   } finally {
     productsLoaded = true;
 
+    // Товары, добавленные менеджером, лежат в Cloudflare KV. Подмешиваем
+    // их к products.json до отрисовки, чтобы карточки сразу попали в каталог.
+    await loadCustomProducts();
+
     if (loadedFromJson) {
       reconcileCart();
       reconcileFavorites();
@@ -2766,6 +2775,46 @@ function reconcileFavorites() {
     favorites = next;
     saveFavorites();
   }
+}
+
+// Товары, созданные менеджером из мини-приложения.
+async function loadCustomProducts() {
+  if (!ORDERS_ENDPOINT) return;
+
+  try {
+    const response = await fetch(`${ORDERS_ENDPOINT}/catalog`, {
+      headers: { Accept: 'application/json' },
+      cache: 'no-store'
+    });
+    if (!response.ok) return;
+
+    const data = await response.json();
+    const items = Array.isArray(data?.products) ? data.products : [];
+    if (!items.length) return;
+
+    const base = products.filter(product => !product.custom);
+    const known = new Set(base.map(product => String(product.id)));
+    const custom = items
+      .filter(item => item && item.id != null && !known.has(String(item.id)))
+      .map(normalizeCustomProduct);
+
+    products = [...base, ...custom];
+  } catch (error) {
+    // офлайн — остаётся базовый каталог
+  }
+}
+
+function normalizeCustomProduct(item) {
+  const product = { ...item };
+  product.id = Number(item.id);
+  product.price = Number(item.price) || 0;
+  product.oldPrice = Number(item.oldPrice) || 0;
+  product.stock = Number(item.stock) || 0;
+  product.images = Array.isArray(item.images) ? item.images.filter(Boolean) : [];
+  product.video = typeof item.video === 'string' ? item.video : '';
+  product.badges = Array.isArray(item.badges) ? item.badges : [];
+  product.custom = true;
+  return product;
 }
 
 function updateCategoryVisibility() {
@@ -2965,7 +3014,7 @@ function buildProductCard(product, options = {}) {
     <div class="card ${isOutOfStock ? 'card-out-of-stock' : ''}" data-id="${product.id}">
       <button type="button" class="card-hitbox" aria-label="Открыть товар: ${safeTitle}"></button>
       <div class="card-image-wrapper">
-        <div class="card-badges">${getBadgesHtml(product)}${priceDrop > 0 ? `<span class="badge-tag price-drop" title="Было ${formatPrice(product.price + priceDrop)}">ПОДЕШЕВЕЛ</span>` : ''}</div>
+        <div class="card-badges">${getBadgesHtml(product)}${product.video ? '<span class="badge-tag video">▶ ВИДЕО</span>' : ''}${priceDrop > 0 ? `<span class="badge-tag price-drop" title="Было ${formatPrice(product.price + priceDrop)}">ПОДЕШЕВЕЛ</span>` : ''}</div>
         <button type="button" class="card-fav ${active ? 'active' : ''}" data-fav="${product.id}"
                 data-title="${safeTitle}" aria-pressed="${active}"
                 aria-label="${active ? 'Убрать из избранного' : 'Добавить в избранное'}: ${safeTitle}">
@@ -3264,6 +3313,21 @@ function openProduct(id) {
   const thumbs = thumbsContainer ? Array.from(thumbsContainer.querySelectorAll('.gallery-thumb')) : [];
   let currentIndex = 0;
 
+  // Видео товара — отдельным блоком под галереей.
+  const videoContainer = document.getElementById('productVideo');
+  if (videoContainer) {
+    if (product.video) {
+      videoContainer.hidden = false;
+      videoContainer.innerHTML = `
+        <video controls playsinline preload="metadata" poster="${escapeHtml(images[0] || '')}">
+          <source src="${escapeHtml(product.video)}">
+        </video>`;
+    } else {
+      videoContainer.hidden = true;
+      videoContainer.innerHTML = '';
+    }
+  }
+
   gallery.onscroll = () => {
     const width = gallery.clientWidth || 1;
     const index = Math.max(0, Math.min(images.length - 1, Math.round(gallery.scrollLeft / width)));
@@ -3506,6 +3570,309 @@ async function saveProductStock(product, stock) {
 // Превью справа: как карточка выглядит для покупателя.
 let editPreviewTimer = null;
 
+// Фото нового товара до отправки: сжатые data URL (JPEG).
+let pendingProductPhotos = [];
+
+// Видео нового товара: data URL для отправки и object URL для превью.
+let pendingProductVideo = '';
+let pendingProductVideoPreview = '';
+
+function fileToDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(reader.error || new Error('read_failed'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function renderPendingVideo() {
+  const container = document.querySelector('[data-create-video]');
+  if (!container) return;
+
+  container.innerHTML = pendingProductVideoPreview ? `
+    <div class="edit-video">
+      <video src="${pendingProductVideoPreview}" controls playsinline preload="metadata"></video>
+      <button type="button" data-create-video-remove aria-label="Удалить видео">✕</button>
+    </div>
+  ` : '';
+}
+
+function resetPendingVideo() {
+  pendingProductVideo = '';
+  if (pendingProductVideoPreview) URL.revokeObjectURL(pendingProductVideoPreview);
+  pendingProductVideoPreview = '';
+  renderPendingVideo();
+}
+
+async function handleCreateVideo(input) {
+  const file = input?.files?.[0];
+  if (!file) return;
+
+  if (!file.type.startsWith('video/')) {
+    showToast('Выберите видеофайл', 'error');
+    input.value = '';
+    return;
+  }
+
+  if (file.size > MAX_VIDEO_UPLOAD_BYTES) {
+    showToast('Видео больше 20 МБ — запишите ролик покороче', 'error');
+    input.value = '';
+    return;
+  }
+
+  try {
+    pendingProductVideo = await fileToDataUrl(file);
+  } catch (error) {
+    showToast('Не удалось прочитать видео', 'error');
+    input.value = '';
+    return;
+  }
+
+  if (pendingProductVideoPreview) URL.revokeObjectURL(pendingProductVideoPreview);
+  pendingProductVideoPreview = URL.createObjectURL(file);
+  renderPendingVideo();
+  input.value = '';
+}
+
+function renderPendingPhotos() {
+  const container = document.querySelector('[data-create-photos]');
+  if (!container) return;
+
+  container.innerHTML = pendingProductPhotos.map((src, index) => `
+    <div class="edit-photo">
+      <img src="${src}" alt="Фото ${index + 1}">
+      <button type="button" data-create-photo-remove="${index}" aria-label="Удалить фото ${index + 1}">✕</button>
+    </div>
+  `).join('');
+}
+
+function loadImageElement(src) {
+  return new Promise((resolve, reject) => {
+    const image = new Image();
+    image.onload = () => resolve(image);
+    image.onerror = () => reject(new Error('image_load_failed'));
+    image.src = src;
+  });
+}
+
+// Сжимаем фото на телефоне, чтобы не гнать в Cloudflare тяжёлые файлы.
+async function preparePhoto(file) {
+  const dataUrl = await fileToDataUrl(file);
+
+  try {
+    const image = await loadImageElement(dataUrl);
+    const width = image.naturalWidth || image.width;
+    const height = image.naturalHeight || image.height;
+    const maxSide = 1280;
+    const scale = Math.min(1, maxSide / Math.max(width, height));
+    const targetWidth = Math.max(1, Math.round(width * scale));
+    const targetHeight = Math.max(1, Math.round(height * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = targetWidth;
+    canvas.height = targetHeight;
+    const context = canvas.getContext('2d');
+    if (!context) return dataUrl;
+
+    context.fillStyle = '#ffffff';
+    context.fillRect(0, 0, targetWidth, targetHeight);
+    context.drawImage(image, 0, 0, targetWidth, targetHeight);
+
+    return canvas.toDataURL('image/jpeg', 0.82);
+  } catch (error) {
+    return dataUrl;
+  }
+}
+
+async function handleCreatePhotos(input) {
+  const files = Array.from(input?.files || []);
+  if (!files.length) return;
+
+  const free = MAX_PRODUCT_PHOTOS - pendingProductPhotos.length;
+  if (free <= 0) {
+    showToast(`Можно добавить не больше ${MAX_PRODUCT_PHOTOS} фото`, 'error');
+    input.value = '';
+    return;
+  }
+
+  const selected = files.slice(0, free);
+  if (files.length > free) showToast(`Можно добавить не больше ${MAX_PRODUCT_PHOTOS} фото`, 'error');
+
+  for (const file of selected) {
+    if (!file.type.startsWith('image/')) continue;
+    try {
+      pendingProductPhotos.push(await preparePhoto(file));
+    } catch (error) {
+      showToast('Не удалось прочитать фото', 'error');
+    }
+  }
+
+  input.value = '';
+  renderPendingPhotos();
+}
+
+async function createProductFromForm(button) {
+  const form = button.closest('[data-edit-create]');
+  if (!form) return;
+
+  const field = name => form.querySelector(`[data-create-field="${name}"]`)?.value;
+  const statusEl = form.querySelector('[data-create-status]');
+
+  const title = String(field('title') || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+  const price = Math.round(Number(field('price')));
+  const oldPrice = Math.max(0, Math.round(Number(field('oldPrice')) || 0));
+  const stock = Math.max(0, Math.min(999, Math.round(Number(field('stock')) || 0)));
+  const category = String(field('category') || 'accessories');
+  const desc = String(field('desc') || '').trim().slice(0, 4000);
+
+  if (title.length < 2) {
+    showToast('Название: минимум 2 символа', 'error');
+    form.querySelector('[data-create-field="title"]')?.focus();
+    return;
+  }
+
+  if (!Number.isFinite(price) || price <= 0) {
+    showToast('Цена должна быть больше нуля', 'error');
+    form.querySelector('[data-create-field="price"]')?.focus();
+    return;
+  }
+
+  if (oldPrice > 0 && oldPrice <= price) {
+    showToast('Старая цена должна быть больше новой', 'error');
+    form.querySelector('[data-create-field="oldPrice"]')?.focus();
+    return;
+  }
+
+  if (!pendingProductPhotos.length) {
+    showToast('Добавьте хотя бы одно фото', 'error');
+    return;
+  }
+
+  const initData = ensureTelegramApp()?.initData || '';
+  if (!ORDERS_ENDPOINT || !initData) {
+    showToast('Откройте сайт через Telegram, чтобы добавлять товары', 'error');
+    return;
+  }
+
+  button.disabled = true;
+  button.textContent = 'ДОБАВЛЯЮ…';
+  if (statusEl) statusEl.textContent = 'Загружаем фото…';
+
+  try {
+    const response = await fetch(ORDERS_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        type: 'product-create',
+        initData,
+        title,
+        price,
+        oldPrice,
+        stock,
+        category,
+        desc,
+        images: pendingProductPhotos,
+        video: pendingProductVideo
+      })
+    });
+    const data = await response.json().catch(() => ({}));
+
+    if (!response.ok || !data.product) {
+      const messages = {
+        manager_only: 'Нет прав менеджера',
+        invalid_title: 'Название: от 2 до 120 символов',
+        invalid_price: 'Проверьте цену',
+        invalid_old_price: 'Проверьте старую цену',
+        images_required: 'Добавьте хотя бы одно фото',
+        invalid_image: 'Фото не подходит — выберите JPG, PNG или WebP',
+        image_too_large: 'Фото слишком большое — попробуйте другое',
+        invalid_video: 'Видео не подходит — выберите MP4, MOV или WebM',
+        video_too_large: 'Видео больше 20 МБ — запишите ролик покороче'
+      };
+      showToast(messages[data.error] || 'Не удалось добавить товар', 'error');
+      return;
+    }
+
+    const product = normalizeCustomProduct(data.product);
+    products = products.filter(item => String(item.id) !== String(product.id));
+    products.push(product);
+    pendingProductPhotos = [];
+    resetPendingVideo();
+
+    renderCatalog();
+    renderRecent();
+    updateCategoryVisibility();
+    renderEditList();
+    updateUI();
+
+    playSound('success');
+    triggerHaptic('success');
+    showToast('Товар добавлен в каталог', 'success');
+  } catch (error) {
+    showToast('Нет связи с сервером', 'error');
+  } finally {
+    button.disabled = false;
+    button.textContent = 'ДОБАВИТЬ ТОВАР';
+  }
+}
+
+async function deleteCustomProduct(button) {
+  const card = button.closest('[data-edit-id]');
+  if (!card) return;
+
+  const product = products.find(item => String(item.id) === card.dataset.editId);
+  if (!product || !product.custom) return;
+
+  const initData = ensureTelegramApp()?.initData || '';
+  if (!ORDERS_ENDPOINT || !initData) {
+    showToast('Откройте сайт через Telegram, чтобы удалять товары', 'error');
+    return;
+  }
+
+  button.disabled = true;
+
+  try {
+    const response = await fetch(ORDERS_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        type: 'product-delete',
+        productId: String(product.id),
+        initData
+      })
+    });
+    const data = await response.json().catch(() => ({}));
+
+    if (!response.ok) {
+      showToast(data.error === 'manager_only' ? 'Нет прав менеджера' : 'Не удалось удалить товар', 'error');
+      return;
+    }
+
+    products = products.filter(item => String(item.id) !== String(product.id));
+    cart = cart.filter(item => String(item.id) !== String(product.id));
+    favorites = favorites.filter(id => String(id) !== String(product.id));
+    saveCart();
+    saveFavorites();
+
+    renderCatalog();
+    renderRecent();
+    renderFavorites();
+    updateCategoryVisibility();
+    updateUI();
+    updateFavoriteUI();
+    renderEditList();
+
+    playSound('success');
+    triggerHaptic('success');
+    showToast('Товар удалён', 'success');
+  } catch (error) {
+    showToast('Нет связи с сервером', 'error');
+  } finally {
+    button.disabled = false;
+  }
+}
+
 function readEditCardProduct(card, product) {
   const field = name => card.querySelector(`[data-edit-field="${name}"]`)?.value;
   const preview = { ...product };
@@ -3518,6 +3885,9 @@ function readEditCardProduct(card, product) {
   preview.oldPrice = Math.max(0, Math.round(Number(field('oldPrice')) || 0));
   preview.stock = Math.max(0, Math.min(999, Math.round(Number(field('stock')) || 0)));
   preview.desc = String(field('desc') || '').trim();
+
+  const category = field('category');
+  if (category && CATEGORY_LABELS[category]) preview.category = category;
 
   return preview;
 }
@@ -3562,10 +3932,80 @@ function renderEditList() {
     return;
   }
 
-  container.innerHTML = products.map(product => {
+  const categoryOptions = Object.entries(CATEGORY_LABELS)
+    .map(([value, label]) => `<option value="${value}">${escapeHtml(label)}</option>`)
+    .join('');
+
+  const createForm = `
+    <section class="edit-create" data-edit-create>
+      <div class="edit-create-title">Новый товар</div>
+      <p class="edit-create-sub">Добавьте фото, название, цену и наличие — карточка сразу появится в каталоге у покупателей.</p>
+
+      <div class="edit-photos">
+        <label class="edit-photo-add">
+          <input type="file" accept="image/*" multiple data-create-photos-input>
+          <span class="edit-photo-plus" aria-hidden="true">＋</span>
+          <span>ФОТО</span>
+        </label>
+        <div class="edit-photos-grid" data-create-photos></div>
+      </div>
+
+      <div class="edit-video-block">
+        <label class="edit-video-add">
+          <input type="file" accept="video/*" data-create-video-input>
+          <span class="edit-video-icon" aria-hidden="true">🎬</span>
+          <span>ВИДЕО · НЕОБЯЗАТЕЛЬНО</span>
+        </label>
+        <div class="edit-video-preview" data-create-video></div>
+      </div>
+      <p class="edit-video-hint">Короткий ролик до 20 МБ — покупатель увидит товар в движении.</p>
+
+      <label class="edit-field edit-field--title">
+        <span>НАЗВАНИЕ</span>
+        <input type="text" maxlength="120" data-create-field="title" enterkeyhint="done"
+               autocapitalize="sentences" placeholder="Например, Apple Watch S11 46mm">
+      </label>
+
+      <div class="edit-grid">
+        <label class="edit-field">
+          <span>ЦЕНА, ₽</span>
+          <input type="number" min="1" max="1000000" step="1" inputmode="numeric"
+                 data-create-field="price" placeholder="0">
+        </label>
+        <label class="edit-field">
+          <span>СТАРАЯ ЦЕНА, ₽</span>
+          <input type="number" min="0" max="1000000" step="1" inputmode="numeric"
+                 data-create-field="oldPrice" value="0">
+        </label>
+        <label class="edit-field">
+          <span>НАЛИЧИЕ, ШТ.</span>
+          <input type="number" min="0" max="999" step="1" inputmode="numeric"
+                 data-create-field="stock" value="1">
+        </label>
+      </div>
+
+      <label class="edit-field edit-field--wide">
+        <span>КАТЕГОРИЯ</span>
+        <select data-create-field="category">${categoryOptions}</select>
+      </label>
+
+      <label class="edit-field edit-field--wide">
+        <span>ОПИСАНИЕ</span>
+        <textarea rows="5" maxlength="4000" data-create-field="desc"
+                  placeholder="Что важно знать о товаре"></textarea>
+      </label>
+
+      <div class="edit-actions">
+        <button type="button" class="edit-save" data-create-save>ДОБАВИТЬ ТОВАР</button>
+        <span class="edit-status" data-create-status></span>
+      </div>
+    </section>`;
+
+  const cards = products.map(product => {
     const image = getProductImages(product)[0] || NO_PHOTO;
     const desc = typeof product.desc === 'string' ? product.desc : '';
     const stock = Number(product.stock) || 0;
+    const customNote = product.custom ? ' · добавлен с телефона' : '';
 
     return `
       <article class="edit-card" data-edit-id="${product.id}">
@@ -3576,7 +4016,7 @@ function renderEditList() {
             <div class="edit-card-title">${escapeHtml(product.title)}</div>
             <div class="edit-card-meta" data-edit-meta>
               ID ${product.id} · ${escapeHtml(CATEGORY_LABELS[product.category] || product.category || '')} ·
-              ${stock > 0 ? `в наличии ${stock} шт.` : 'нет в наличии'}
+              ${stock > 0 ? `в наличии ${stock} шт.` : 'нет в наличии'}${customNote}
             </div>
           </div>
         </div>
@@ -3606,6 +4046,16 @@ function renderEditList() {
           </label>
         </div>
 
+        ${product.custom ? `
+        <label class="edit-field edit-field--wide">
+          <span>КАТЕГОРИЯ</span>
+          <select data-edit-field="category">
+            ${Object.entries(CATEGORY_LABELS).map(([value, label]) =>
+              `<option value="${value}"${product.category === value ? ' selected' : ''}>${escapeHtml(label)}</option>`
+            ).join('')}
+          </select>
+        </label>` : ''}
+
         <label class="edit-field edit-field--wide">
           <span>ОПИСАНИЕ</span>
           <textarea rows="6" maxlength="4000" data-edit-field="desc"
@@ -3614,10 +4064,15 @@ function renderEditList() {
 
         <div class="edit-actions">
           <button type="button" class="edit-save" data-edit-save>СОХРАНИТЬ</button>
+          ${product.custom ? '<button type="button" class="edit-delete" data-edit-delete>УДАЛИТЬ</button>' : ''}
           <span class="edit-status" data-edit-status></span>
         </div>
       </article>`;
   }).join('');
+
+  container.innerHTML = createForm + cards;
+  renderPendingPhotos();
+  renderPendingVideo();
 
   // Если ручной правки ещё нет — показываем текст из desc_file.
   container.querySelectorAll('[data-edit-id]').forEach(card => {
@@ -3697,6 +4152,7 @@ async function saveProductFromEditCard(button) {
   const oldPriceInput = card.querySelector('[data-edit-field="oldPrice"]');
   const stockInput = card.querySelector('[data-edit-field="stock"]');
   const descInput = card.querySelector('[data-edit-field="desc"]');
+  const categoryInput = card.querySelector('[data-edit-field="category"]');
   const statusEl = card.querySelector('[data-edit-status]');
 
   const title = String(titleInput?.value || '').replace(/\s+/g, ' ').trim().slice(0, 120);
@@ -3704,6 +4160,7 @@ async function saveProductFromEditCard(button) {
   const oldPrice = Math.max(0, Math.round(Number(oldPriceInput?.value) || 0));
   const stock = Math.max(0, Math.min(999, Math.round(Number(stockInput?.value) || 0)));
   const desc = String(descInput?.value || '').trim().slice(0, 4000);
+  const category = categoryInput && CATEGORY_LABELS[categoryInput.value] ? categoryInput.value : '';
 
   if (title.length < 2) {
     showToast('Название: минимум 2 символа', 'error');
@@ -3728,7 +4185,7 @@ async function saveProductFromEditCard(button) {
   button.textContent = 'СОХРАНЯЮ…';
   if (statusEl) statusEl.textContent = '';
 
-  const data = await saveProductData(product, { title, price, oldPrice, stock, desc, previousStock });
+  const data = await saveProductData(product, { title, price, oldPrice, stock, desc, category, previousStock });
 
   button.disabled = false;
   button.textContent = 'СОХРАНИТЬ';
@@ -3738,6 +4195,7 @@ async function saveProductFromEditCard(button) {
   product.price = price;
   product.oldPrice = oldPrice;
   product.stock = stock;
+  if (category) product.category = category;
   if (desc) {
     product.desc = desc;
     product.descOverridden = true;
@@ -3746,7 +4204,13 @@ async function saveProductFromEditCard(button) {
     delete product.descOverridden;
   }
 
-  productOverrides[String(product.id)] = { title, price, oldPrice, desc };
+  // Для товаров из мини-приложения правка уже лежит в custom:<id>,
+  // поэтому локальное наложение не нужно — иначе оно переживёт перезагрузку.
+  if (product.custom) {
+    delete productOverrides[String(product.id)];
+  } else {
+    productOverrides[String(product.id)] = { title, price, oldPrice, desc };
+  }
   stockOverrides[String(product.id)] = stock;
 
   const cardTitle = card.querySelector('.edit-card-title');
@@ -3754,7 +4218,8 @@ async function saveProductFromEditCard(button) {
 
   const meta = card.querySelector('[data-edit-meta]');
   if (meta) {
-    meta.textContent = `ID ${product.id} · ${CATEGORY_LABELS[product.category] || product.category || ''} · ${stock > 0 ? `в наличии ${stock} шт.` : 'нет в наличии'}`;
+    const customNote = product.custom ? ' · добавлен с телефона' : '';
+    meta.textContent = `ID ${product.id} · ${CATEGORY_LABELS[product.category] || product.category || ''} · ${stock > 0 ? `в наличии ${stock} шт.` : 'нет в наличии'}${customNote}`;
   }
   if (statusEl) {
     statusEl.textContent = data.notified
@@ -4839,11 +5304,58 @@ function bindEvents() {
     else window.open(url, '_blank', 'noopener');
   });
 
-  // Режим менеджера: сохранение карточки товара
+  // Режим менеджера: сохранение, добавление и удаление товара
   document.getElementById('editList')?.addEventListener('click', event => {
-    const button = event.target.closest('[data-edit-save]');
-    if (!button) return;
-    saveProductFromEditCard(button);
+    const saveButton = event.target.closest('[data-edit-save]');
+    if (saveButton) {
+      saveProductFromEditCard(saveButton);
+      return;
+    }
+
+    const createButton = event.target.closest('[data-create-save]');
+    if (createButton) {
+      createProductFromForm(createButton);
+      return;
+    }
+
+    const removePhoto = event.target.closest('[data-create-photo-remove]');
+    if (removePhoto) {
+      pendingProductPhotos.splice(Number(removePhoto.dataset.createPhotoRemove), 1);
+      renderPendingPhotos();
+      return;
+    }
+
+    const removeVideo = event.target.closest('[data-create-video-remove]');
+    if (removeVideo) {
+      resetPendingVideo();
+      return;
+    }
+
+    const deleteButton = event.target.closest('[data-edit-delete]');
+    if (deleteButton) {
+      const card = deleteButton.closest('[data-edit-id]');
+      const product = products.find(item => String(item.id) === card?.dataset.editId);
+      if (!product) return;
+
+      openConfirm({
+        title: 'Удалить товар?',
+        text: `«${product.title}» исчезнет из каталога у всех покупателей. Это действие нельзя отменить.`,
+        confirmText: 'УДАЛИТЬ',
+        onConfirm: () => deleteCustomProduct(deleteButton)
+      });
+    }
+  });
+
+  // Режим менеджера: фото и видео нового товара
+  document.getElementById('editList')?.addEventListener('change', event => {
+    const photoInput = event.target.closest('[data-create-photos-input]');
+    if (photoInput) {
+      handleCreatePhotos(photoInput);
+      return;
+    }
+
+    const videoInput = event.target.closest('[data-create-video-input]');
+    if (videoInput) handleCreateVideo(videoInput);
   });
 
   // Режим менеджера: превью справа обновляется при вводе

@@ -317,6 +317,7 @@ button { touch-action: manipulation; }
 .badge-tag.new { background: var(--accent); color: #000; }
 .badge-tag.hit { background: var(--warning); color: #000; }
 .badge-tag.discount { background: var(--danger); color: #000; }
+.badge-tag.video { background: #7c5cff; color: #fff; }
 
 .card-body { padding: 12px; display: flex; flex-direction: column; flex-grow: 1; }
 .card-title { font-size: 14px; font-weight: 500; line-height: 1.3; min-height: 2.6em; margin-bottom: 8px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; color: #ddd; }
@@ -860,6 +861,21 @@ button.about-step:focus-visible { outline: 2px solid var(--accent); outline-offs
 }
 .gallery-thumbs[hidden] { display: none; }
 .gallery-thumbs::-webkit-scrollbar { display: none; }
+
+/* Видео товара под галереей */
+.product-video {
+  padding: 10px 16px 0;
+  background: #000;
+}
+.product-video[hidden] { display: none; }
+.product-video video {
+  display: block;
+  width: 100%;
+  max-height: 62vh;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: var(--radius);
+  background: #000;
+}
 .gallery-thumb {
   flex: 0 0 48px;
   width: 48px;
@@ -2430,6 +2446,197 @@ textarea:focus-visible,
   color: var(--text-3);
 }
 
+/* ── Новый товар из мини-приложения ──────────────────────── */
+.edit-create {
+  padding: 16px;
+  margin-bottom: 16px;
+  border: 1px dashed rgba(109, 223, 200, 0.45);
+  border-radius: var(--radius-lg);
+  background: linear-gradient(180deg, rgba(109, 223, 200, 0.07), rgba(109, 223, 200, 0.01));
+}
+
+.edit-create-title {
+  font-size: 15px;
+  font-weight: 800;
+}
+
+.edit-create-sub {
+  margin: 4px 0 12px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-3);
+}
+
+.edit-photos {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.edit-photos-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.edit-video-block {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.edit-video-add {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 14px;
+  overflow: hidden;
+  border: 1px dashed var(--border);
+  border-radius: 12px;
+  background: var(--surface-2);
+  color: var(--text-3);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.5px;
+  cursor: pointer;
+  transition: border-color 0.2s, color 0.2s;
+}
+
+.edit-video-add:active {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.edit-video-add input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+}
+
+.edit-video-icon { font-size: 16px; }
+
+.edit-video-preview { display: flex; }
+
+.edit-video {
+  position: relative;
+  width: 132px;
+  height: 74px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: #000;
+}
+
+.edit-video video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.edit-video button {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.72);
+  color: #fff;
+  font-size: 12px;
+  line-height: 22px;
+  cursor: pointer;
+}
+
+.edit-video-hint {
+  margin: 0 0 12px;
+  font-size: 10px;
+  line-height: 1.4;
+  color: var(--text-3);
+}
+
+.edit-photo-add {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  width: 72px;
+  height: 72px;
+  flex-shrink: 0;
+  overflow: hidden;
+  border: 1px dashed var(--border);
+  border-radius: 12px;
+  background: var(--surface-2);
+  color: var(--text-3);
+  font-size: 8px;
+  font-weight: 800;
+  letter-spacing: 0.4px;
+  text-align: center;
+  cursor: pointer;
+  transition: border-color 0.2s, color 0.2s;
+}
+
+.edit-photo-add:active {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.edit-photo-add input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+}
+
+.edit-photo-plus {
+  font-size: 22px;
+  line-height: 1;
+  color: var(--accent);
+}
+
+.edit-photo {
+  position: relative;
+  width: 72px;
+  height: 72px;
+  flex-shrink: 0;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface-2);
+}
+
+.edit-photo img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.edit-photo button {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.72);
+  color: #fff;
+  font-size: 12px;
+  line-height: 22px;
+  cursor: pointer;
+}
+
 .edit-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -2449,7 +2656,8 @@ textarea:focus-visible,
 }
 
 .edit-field input,
-.edit-field textarea {
+.edit-field textarea,
+.edit-field select {
   width: 100%;
   padding: 10px;
   border: 1px solid var(--border);
@@ -2458,6 +2666,18 @@ textarea:focus-visible,
   color: var(--text);
   font-size: 14px;
   font-weight: 600;
+}
+
+.edit-field select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 32px;
+  background-image: linear-gradient(45deg, transparent 50%, var(--text-2) 50%),
+    linear-gradient(135deg, var(--text-2) 50%, transparent 50%);
+  background-position: calc(100% - 16px) 50%, calc(100% - 11px) 50%;
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+  text-align: left;
 }
 
 .edit-field input { text-align: center; }
@@ -2471,7 +2691,8 @@ textarea:focus-visible,
 }
 
 .edit-field input:focus,
-.edit-field textarea:focus {
+.edit-field textarea:focus,
+.edit-field select:focus {
   outline: none;
   border-color: var(--accent);
   box-shadow: 0 0 0 2px rgba(109, 223, 200, 0.12);
@@ -2487,7 +2708,8 @@ textarea:focus-visible,
    а кнопка сохранения — занимать всю ширину и легко попадать пальцем. */
 @media (max-width: 480px) {
   .edit-field input,
-  .edit-field textarea {
+  .edit-field textarea,
+  .edit-field select {
     font-size: 16px;
   }
 
@@ -2502,6 +2724,11 @@ textarea:focus-visible,
   .edit-save {
     width: 100%;
     padding: 14px 20px;
+  }
+
+  .edit-delete {
+    width: 100%;
+    padding: 12px 20px;
   }
 }
 
@@ -2527,6 +2754,23 @@ textarea:focus-visible,
 
 .edit-save:active { transform: scale(0.98); filter: brightness(0.92); }
 .edit-save:disabled { opacity: 0.6; cursor: progress; }
+
+.edit-delete {
+  padding: 12px 16px;
+  border: 1px solid rgba(255, 92, 92, 0.5);
+  border-radius: 12px;
+  background: transparent;
+  color: #ff6b6b;
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 1px;
+  text-transform: uppercase;
+  cursor: pointer;
+  transition: background 0.2s, border-color 0.2s;
+}
+
+.edit-delete:active { background: rgba(255, 92, 92, 0.12); border-color: #ff6b6b; }
+.edit-delete:disabled { opacity: 0.6; cursor: progress; }
 
 .edit-status {
   font-size: 11px;
