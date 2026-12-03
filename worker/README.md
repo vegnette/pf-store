@@ -77,7 +77,8 @@ Telegram присылает его только с заголовком `x-teleg
   подарок: `case` (чехол), `cable` (провод) или `strap` (ремешок).
   `images` — массив data URL (JPEG/PNG/WebP, до 6 штук, до 2,5 МБ каждая), `video` — необязательный
   data URL (MP4/MOV/WebM, до 20 МБ). Worker сохраняет файлы в KV и возвращает
-  готовый товар с ID от 1001 и ссылками `/media/<uuid>`.
+  готовый товар с ID от 1001 и ссылками `/media/<uuid>`. После создания всем
+  известным покупателям уходит сообщение о новом товаре (кроме менеджеров).
 - `POST /` `{ type:'product-delete', productId, initData }` — только менеджер:
   удаляет товар из мини-приложения вместе с его фото и видео. Базовый товар
   из `products.json` скрывается через KV-ключ `hidden:<id>` и пропадает
@@ -98,12 +99,13 @@ Telegram присылает его только с заголовком `x-teleg
 `stock:<товар>`, ручные правки товара — `product:<товар>` в виде
 `{"title","price","oldPrice","desc","updatedAt","updatedBy"}`, избранное —
 `fav:<user>` (`{"ids":[…],"at","name","username"}`), переписка с ботом —
-`msgs:<user>` (`{"items":[{role,text,at}]}`, хранится 90 дней). Подписка удаляется
+`msgs:<user>` (`{"items":[{role,text,at}]}`, хранится 90 дней), пользователи бота —
+`user:<user>` (`{"id","name","username","at"}`). Подписка удаляется
 после успешного уведомления. Наличие в `product:<товар>` дублируется, чтобы
 одна карточка в панели менеджера сохранялась одним запросом.
 
 Товары, добавленные менеджером, лежат отдельно: `custom:<id>`
-(`{"id","category","title","price","oldPrice","stock","desc","images":[…],"video","badges","custom":true,…}`),
+(`{"id","category","title","price","oldPrice","stock","desc","gift","gift_short","gift_desc","images":[…],"video","badges","custom":true,…}`),
 их файлы — `media:<uuid>` с метаданными `{contentType}`. Товары из
 `products.json` (ID 1–5) не перезаписываются: новые получают ID от 1001.
 Правка такого товара обновляет `custom:<id>`, а не `product:<id>`.

@@ -674,6 +674,82 @@ async function notifyWatchers(env, productId, title, price) {
   return sent;
 }
 
+// Постоянная база пользователей бота для рассылки о новых товарах.
+async function registerBotUser(env, userId, profile = {}) {
+  const id = String(userId || '').trim();
+  if (!/^\d+$/.test(id)) return;
+
+  await env.ORDERS_KV.put(`user:${id}`, JSON.stringify({
+    id: Number(id),
+    name: String(profile.first_name || '').slice(0, 80),
+    username: String(profile.username || '').slice(0, 80),
+    at: new Date().toISOString()
+  }));
+}
+
+// Собираем аудиторию из всех мест, где остаётся ID покупателя:
+// сообщения боту, избранное, подписки на наличие и заказы.
+async function listBroadcastUserIds(env) {
+  const ids = new Set();
+
+  for (const prefix of ['user:', 'fav:', 'msgs:']) {
+    const list = await env.ORDERS_KV.list({ prefix });
+    for (const key of list.keys) {
+      const id = key.name.slice(prefix.length);
+      if (/^\d+$/.test(id)) ids.add(id);
+    }
+  }
+
+  const watches = await env.ORDERS_KV.list({ prefix: 'watch:' });
+  for (const key of watches.keys) {
+    const id = key.name.split(':').pop();
+    if (/^\d+$/.test(id)) ids.add(id);
+  }
+
+  const orders = await listOrders(env);
+  for (const order of orders) {
+    const id = String(order.user?.id || '');
+    if (/^\d+$/.test(id)) ids.add(id);
+  }
+
+  for (const id of managerIds(env)) ids.delete(String(id));
+
+  return [...ids];
+}
+
+async function broadcastNewProduct(env, product) {
+  const token = managerToken(env);
+  if (!token || !product?.id) return 0;
+
+  const ids = await listBroadcastUserIds(env);
+  if (!ids.length) return 0;
+
+  const lines = [
+    '🆕 Новый товар в PF Store',
+    '',
+    String(product.title || 'Новый товар'),
+    `${formatMoney(product.price)}${Number(product.oldPrice) > Number(product.price) ? ` · было ${formatMoney(product.oldPrice)}` : ''}`,
+    product.gift_short ? `🎁 ${product.gift_short}` : '',
+    Number(product.stock) > 0 ? 'В наличии' : 'Под заказ'
+  ].filter(Boolean);
+
+  const text = lines.join('\n');
+  const keyboard = {
+    inline_keyboard: [[{ text: 'Открыть товар', url: `${STORE_URL}?product=${product.id}` }]]
+  };
+
+  let sent = 0;
+  for (let index = 0; index < ids.length; index += 20) {
+    const chunk = ids.slice(index, index + 20);
+    const results = await Promise.all(
+      chunk.map(userId => sendTelegram(env, token, userId, text, keyboard))
+    );
+    sent += results.filter(Boolean).length;
+  }
+
+  return sent;
+}
+
 // --- ОТЧЁТ ЗА ДЕНЬ ---
 
 function barnaulDayRange(now = Date.now()) {
@@ -881,6 +957,9 @@ async function handleTelegramUpdate(env, update) {
   // Журнал переписки для карточки клиента в панели менеджера.
   const sender = message.from || {};
   const senderId = sender.id || message.chat.id;
+  if (senderId && !sender.is_bot) {
+    await registerBotUser(env, senderId, sender);
+  }
   if (text && senderId && !sender.is_bot) {
     await appendCustomerMessage(
       env,
@@ -1184,6 +1263,15 @@ export default {
 
       await env.ORDERS_KV.put(customKey(id), JSON.stringify(product));
       await env.ORDERS_KV.put(stockKey(id), String(stock));
+
+      // Рассылка покупателям о новом товаре. В продакшене не задерживает
+      // ответ менеджеру, в тестах без ctx выполняется сразу.
+      const broadcast = broadcastNewProduct(env, product).catch(error => {
+        console.error('broadcast_failed', error.message);
+        return 0;
+      });
+      if (typeof ctx?.waitUntil === 'function') ctx.waitUntil(broadcast);
+      else await broadcast;
 
       return json({ product });
     }
