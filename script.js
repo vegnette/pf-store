@@ -34,6 +34,12 @@ const CATEGORY_LABELS = {
   accessories: 'аксессуары'
 };
 
+const GIFT_LABELS = {
+  case: 'Чехол',
+  cable: 'Провод',
+  strap: 'Ремешок'
+};
+
 const NO_PHOTO = './images/no-photo.svg';
 const SORT_MODES = ['popular', 'price-asc', 'price-desc', 'discount', 'new'];
 const MAX_PRODUCT_PHOTOS = 6;
@@ -3737,6 +3743,7 @@ async function createProductFromForm(button) {
   const oldPrice = Math.max(0, Math.round(Number(field('oldPrice')) || 0));
   const stock = Math.max(0, Math.min(999, Math.round(Number(field('stock')) || 0)));
   const category = String(field('category') || 'accessories');
+  const gift = Object.hasOwn(GIFT_LABELS, field('gift')) ? field('gift') : '';
   const desc = String(field('desc') || '').trim().slice(0, 4000);
 
   if (title.length < 2) {
@@ -3784,6 +3791,7 @@ async function createProductFromForm(button) {
         oldPrice,
         stock,
         category,
+        gift,
         desc,
         images: pendingProductPhotos,
         video: pendingProductVideo
@@ -3949,6 +3957,10 @@ function renderEditList() {
     .map(([value, label]) => `<option value="${value}">${escapeHtml(label)}</option>`)
     .join('');
 
+  const giftOptions = Object.entries(GIFT_LABELS)
+    .map(([value, label]) => `<option value="${value}">${escapeHtml(label)}</option>`)
+    .join('');
+
   const createForm = `
     <section class="edit-create" data-edit-create>
       <div class="edit-create-title">Новый товар</div>
@@ -4000,6 +4012,14 @@ function renderEditList() {
       <label class="edit-field edit-field--wide">
         <span>КАТЕГОРИЯ</span>
         <select data-create-field="category">${categoryOptions}</select>
+      </label>
+
+      <label class="edit-field edit-field--wide">
+        <span>ПОДАРОК</span>
+        <select data-create-field="gift">
+          <option value="">Без подарка</option>
+          ${giftOptions}
+        </select>
       </label>
 
       <label class="edit-field edit-field--wide">

@@ -50,6 +50,7 @@ const BASE_PRICES = { 1: 1500, 2: 1800, 3: 1500, 4: 1800, 5: 4500 };
 // Товары, добавленные менеджером из мини-приложения, лежат в KV
 // отдельно от статического products.json на GitHub Pages.
 const PRODUCT_CATEGORIES = ['watches', 'headphones', 'glasses', 'accessories'];
+const GIFT_LABELS = { case: 'Чехол', cable: 'Провод', strap: 'Ремешок' };
 const MAX_PRODUCT_IMAGES = 6;
 const MAX_MEDIA_BYTES = 2.5 * 1024 * 1024;
 // KV хранит значение до 25 МБ, поэтому видео ограничиваем 20 МБ.
@@ -1096,6 +1097,8 @@ export default {
       const stock = Math.max(0, Math.min(999, Math.round(Number(body.stock) || 0)));
       const desc = String(body.desc || '').trim().slice(0, 4000);
       const category = PRODUCT_CATEGORIES.includes(body.category) ? body.category : 'accessories';
+      const gift = Object.hasOwn(GIFT_LABELS, body.gift) ? body.gift : '';
+      const giftText = gift ? `${GIFT_LABELS[gift]} в подарок` : '';
       const rawImages = Array.isArray(body.images) ? body.images.slice(0, MAX_PRODUCT_IMAGES) : [];
 
       if (title.length < 2) return json({ error: 'invalid_title' }, 400);
@@ -1170,7 +1173,9 @@ export default {
         images,
         video,
         badges: ['new'],
-        gift_desc: '',
+        gift,
+        gift_short: giftText,
+        gift_desc: giftText ? `🎁 ${giftText}!` : '',
         custom: true,
         createdAt: now,
         updatedAt: now,

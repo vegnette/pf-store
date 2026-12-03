@@ -72,9 +72,10 @@ Telegram присылает его только с заголовком `x-teleg
   в наличие (`previousStock <= 0`, новый `stock > 0`), подписчики получают сообщение.
   Если цена стала ниже прежней, покупателям с этим товаром в избранном уходит
   сообщение от бота; число доставленных — в `priceDropNotified`.
-- `POST /` `{ type:'product-create', title, price, oldPrice, stock, category, desc, images, video?, initData }` —
-  только менеджер: создаёт новый товар из мини-приложения. `images` — массив
-  data URL (JPEG/PNG/WebP, до 6 штук, до 2,5 МБ каждая), `video` — необязательный
+- `POST /` `{ type:'product-create', title, price, oldPrice, stock, category, desc, gift?, images, video?, initData }` —
+  только менеджер: создаёт новый товар из мини-приложения. `gift` — необязательный
+  подарок: `case` (чехол), `cable` (провод) или `strap` (ремешок).
+  `images` — массив data URL (JPEG/PNG/WebP, до 6 штук, до 2,5 МБ каждая), `video` — необязательный
   data URL (MP4/MOV/WebM, до 20 МБ). Worker сохраняет файлы в KV и возвращает
   готовый товар с ID от 1001 и ссылками `/media/<uuid>`.
 - `POST /` `{ type:'product-delete', productId, initData }` — только менеджер:
