@@ -411,6 +411,12 @@ async function getProductOverrides(env) {
   return Object.fromEntries(values.filter(([, value]) => value && typeof value === 'object'));
 }
 
+// Скрытые базовые товары из products.json: hidden:<id>.
+async function getHiddenProducts(env) {
+  const list = await env.ORDERS_KV.list({ prefix: 'hidden:' });
+  return list.keys.map(key => key.name.slice(7));
+}
+
 // --- ТОВАРЫ, ДОБАВЛЕННЫЕ МЕНЕДЖЕРОМ, И ФОТО В KV ---
 
 function customKey(productId) {
@@ -947,7 +953,7 @@ export default {
     if ((url.pathname === '/stock' || url.pathname === '/overrides') && request.method === 'GET') {
       const stock = await getStockOverrides(env);
       if (url.pathname === '/stock') return json({ stock });
-      return json({ stock, products: await getProductOverrides(env) });
+      return json({ stock, products: await getProductOverrides(env), hidden: await getHiddenProducts(env) });
     }
 
     // Ручной запуск дневного отчёта (ключ задаётся секретом REPORT_KEY).
@@ -1177,13 +1183,19 @@ export default {
       return json({ product });
     }
 
-    // Удаление товара, созданного из мини-приложения.
+    // Удаление товара с витрины. Созданный в мини-приложении удаляем
+    // полностью, базовый из products.json — скрываем через hidden:<id>.
     if (body.type === 'product-delete') {
       if (!manager) return json({ error: 'manager_only' }, 403);
 
       const productId = String(body.productId || '').trim();
+      if (!productId) return json({ error: 'invalid_product' }, 400);
+
       const custom = await env.ORDERS_KV.get(customKey(productId), 'json');
-      if (!custom) return json({ error: 'not_found' }, 404);
+      if (!custom) {
+        await env.ORDERS_KV.put(`hidden:${productId}`, '1');
+        return json({ ok: true, hidden: true });
+      }
 
       const images = Array.isArray(custom.images) ? custom.images : [];
       await Promise.all(images.map(async image => {

@@ -673,6 +673,9 @@
     <div class="modal-content product-modal">
       <button class="modal-close" id="closeProduct" aria-label="Закрыть карточку товара">✕</button>
       
+      <!-- Видео товара: показываем первым, если менеджер добавил ролик -->
+      <div class="product-video" id="productVideo" hidden></div>
+
       <!-- Галерея с фото -->
       <div class="gallery-container" id="galleryContainer">
         <div class="product-gallery" id="productGallery"></div>
@@ -690,9 +693,6 @@
 
       <!-- Миниатюры: быстрый переход между фото -->
       <div class="gallery-thumbs" id="galleryThumbs" role="tablist" aria-label="Фотографии товара" hidden></div>
-
-      <!-- Видео товара (если менеджер добавил ролик) -->
-      <div class="product-video" id="productVideo" hidden></div>
 
       <!-- Описание и кнопки -->
       <div class="product-info">

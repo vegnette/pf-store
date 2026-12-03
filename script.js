@@ -52,6 +52,7 @@ let products = [];
 let productsLoaded = false;
 let stockOverrides = {};
 let productOverrides = {};
+let hiddenProductIds = [];
 let currentCategory = 'all';
 let searchQuery = '';
 let currentView = 'home';
@@ -911,6 +912,7 @@ async function loadProductOverrides() {
     data = await response.json();
     if (data?.stock && typeof data.stock === 'object') stockOverrides = data.stock;
     if (data?.products && typeof data.products === 'object') productOverrides = data.products;
+    hiddenProductIds = Array.isArray(data?.hidden) ? data.hidden.map(String) : [];
 
     applyProductOverrides();
   } catch (error) {
@@ -920,6 +922,17 @@ async function loadProductOverrides() {
 
 function applyProductOverrides() {
   let changed = false;
+
+  if (hiddenProductIds.length) {
+    const hidden = new Set(hiddenProductIds);
+    const before = products.length;
+    products = products.filter(product => !hidden.has(String(product.id)));
+    if (products.length !== before) {
+      changed = true;
+      reconcileCart();
+      reconcileFavorites();
+    }
+  }
 
   products.forEach(product => {
     const id = String(product.id);
@@ -3313,7 +3326,7 @@ function openProduct(id) {
   const thumbs = thumbsContainer ? Array.from(thumbsContainer.querySelectorAll('.gallery-thumb')) : [];
   let currentIndex = 0;
 
-  // Видео товара — отдельным блоком под галереей.
+  // Видео товара — отдельным блоком перед галереей.
   const videoContainer = document.getElementById('productVideo');
   if (videoContainer) {
     if (product.video) {
@@ -3822,7 +3835,7 @@ async function deleteCustomProduct(button) {
   if (!card) return;
 
   const product = products.find(item => String(item.id) === card.dataset.editId);
-  if (!product || !product.custom) return;
+  if (!product) return;
 
   const initData = ensureTelegramApp()?.initData || '';
   if (!ORDERS_ENDPOINT || !initData) {
@@ -4064,7 +4077,7 @@ function renderEditList() {
 
         <div class="edit-actions">
           <button type="button" class="edit-save" data-edit-save>СОХРАНИТЬ</button>
-          ${product.custom ? '<button type="button" class="edit-delete" data-edit-delete>УДАЛИТЬ</button>' : ''}
+          <button type="button" class="edit-delete" data-edit-delete>УДАЛИТЬ</button>
           <span class="edit-status" data-edit-status></span>
         </div>
       </article>`;

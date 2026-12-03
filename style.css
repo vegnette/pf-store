@@ -862,9 +862,9 @@ button.about-step:focus-visible { outline: 2px solid var(--accent); outline-offs
 .gallery-thumbs[hidden] { display: none; }
 .gallery-thumbs::-webkit-scrollbar { display: none; }
 
-/* Видео товара под галереей */
+/* Видео товара перед галереей */
 .product-video {
-  padding: 10px 16px 0;
+  padding: 10px 16px;
   background: #000;
 }
 .product-video[hidden] { display: none; }
