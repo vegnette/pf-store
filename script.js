@@ -48,6 +48,7 @@ const MAX_VIDEO_UPLOAD_BYTES = 20 * 1024 * 1024;
 // Напоминание о незавершённом заказе
 const CART_SNAPSHOT_KEY = 'pf_cart_snapshot';
 const CART_NUDGE_KEY = 'pf_cart_nudge_dismissed';
+const HIDDEN_PRODUCTS_KEY = 'pf_hidden_products';
 const RESUME_MIN_AGE = 30 * 60 * 1000;
 const RESUME_MAX_AGE = 7 * 24 * 60 * 60 * 1000;
 const RESUME_SNOOZE = 3 * 24 * 60 * 60 * 1000;
@@ -918,7 +919,10 @@ async function loadProductOverrides() {
     data = await response.json();
     if (data?.stock && typeof data.stock === 'object') stockOverrides = data.stock;
     if (data?.products && typeof data.products === 'object') productOverrides = data.products;
-    hiddenProductIds = Array.isArray(data?.hidden) ? data.hidden.map(String) : [];
+    if (Array.isArray(data?.hidden)) {
+      hiddenProductIds = data.hidden.map(String);
+      saveHiddenProducts();
+    }
 
     applyProductOverrides();
   } catch (error) {
@@ -926,19 +930,40 @@ async function loadProductOverrides() {
   }
 }
 
-function applyProductOverrides() {
-  let changed = false;
-
-  if (hiddenProductIds.length) {
-    const hidden = new Set(hiddenProductIds);
-    const before = products.length;
-    products = products.filter(product => !hidden.has(String(product.id)));
-    if (products.length !== before) {
-      changed = true;
-      reconcileCart();
-      reconcileFavorites();
-    }
+// Кешируем удалённые базовые товары, чтобы они не мелькали и не
+// открывались по прямой ссылке до ответа Worker.
+function loadCachedHiddenProducts() {
+  try {
+    const stored = JSON.parse(localStorage.getItem(HIDDEN_PRODUCTS_KEY) || '[]');
+    hiddenProductIds = Array.isArray(stored) ? stored.map(String) : [];
+  } catch (error) {
+    hiddenProductIds = [];
   }
+}
+
+function saveHiddenProducts() {
+  try {
+    localStorage.setItem(HIDDEN_PRODUCTS_KEY, JSON.stringify(hiddenProductIds));
+  } catch (error) {
+    // localStorage может быть недоступен в приватном режиме
+  }
+}
+
+function filterHiddenProducts() {
+  if (!hiddenProductIds.length) return false;
+
+  const hidden = new Set(hiddenProductIds);
+  const before = products.length;
+  products = products.filter(product => !hidden.has(String(product.id)));
+  if (products.length === before) return false;
+
+  reconcileCart();
+  reconcileFavorites();
+  return true;
+}
+
+function applyProductOverrides() {
+  let changed = filterHiddenProducts();
 
   products.forEach(product => {
     const id = String(product.id);
@@ -1002,7 +1027,13 @@ function refreshOpenProductView() {
 
   const product = products.find(item => Number(item.id) === Number(currentProductId));
   const modal = document.getElementById('productModal');
-  if (!product || !modal?.classList.contains('active')) return;
+  if (!product) {
+    // Товар удалили, пока карточка была открыта — закрываем её.
+    if (modal?.classList.contains('active')) closeModal(modal);
+    currentProductId = null;
+    return;
+  }
+  if (!modal?.classList.contains('active')) return;
 
   const title = document.getElementById('productTitle');
   const price = document.getElementById('productPrice');
@@ -2757,6 +2788,10 @@ async function loadProducts() {
     // их к products.json до отрисовки, чтобы карточки сразу попали в каталог.
     await loadCustomProducts();
 
+    // Удалённые базовые товары не показываем даже до ответа Worker.
+    loadCachedHiddenProducts();
+    filterHiddenProducts();
+
     if (loadedFromJson) {
       reconcileCart();
       reconcileFavorites();
@@ -3873,6 +3908,10 @@ async function deleteCustomProduct(button) {
     products = products.filter(item => String(item.id) !== String(product.id));
     cart = cart.filter(item => String(item.id) !== String(product.id));
     favorites = favorites.filter(id => String(id) !== String(product.id));
+    if (!product.custom && !hiddenProductIds.includes(String(product.id))) {
+      hiddenProductIds.push(String(product.id));
+      saveHiddenProducts();
+    }
     saveCart();
     saveFavorites();
 

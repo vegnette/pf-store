@@ -1277,16 +1277,22 @@ export default {
     }
 
     // Удаление товара с витрины. Созданный в мини-приложении удаляем
-    // полностью, базовый из products.json — скрываем через hidden:<id>.
+    // полностью, базовый из products.json — навсегда блокируем через hidden:<id>
+    // и вычищаем все ручные правки и подписки.
     if (body.type === 'product-delete') {
       if (!manager) return json({ error: 'manager_only' }, 403);
 
       const productId = String(body.productId || '').trim();
       if (!productId) return json({ error: 'invalid_product' }, 400);
 
+      const watches = await env.ORDERS_KV.list({ prefix: `watch:${productId}:` });
+
       const custom = await env.ORDERS_KV.get(customKey(productId), 'json');
       if (!custom) {
         await env.ORDERS_KV.put(`hidden:${productId}`, '1');
+        await env.ORDERS_KV.delete(stockKey(productId));
+        await env.ORDERS_KV.delete(productKey(productId));
+        await Promise.all(watches.keys.map(key => env.ORDERS_KV.delete(key.name)));
         return json({ ok: true, hidden: true });
       }
 
@@ -1302,6 +1308,7 @@ export default {
       await env.ORDERS_KV.delete(customKey(productId));
       await env.ORDERS_KV.delete(stockKey(productId));
       await env.ORDERS_KV.delete(productKey(productId));
+      await Promise.all(watches.keys.map(key => env.ORDERS_KV.delete(key.name)));
 
       return json({ ok: true });
     }
