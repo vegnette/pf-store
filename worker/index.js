@@ -51,6 +51,20 @@ const BASE_PRICES = { 1: 1500, 2: 1800, 3: 1500, 4: 1800, 5: 4500 };
 // отдельно от статического products.json на GitHub Pages.
 const PRODUCT_CATEGORIES = ['watches', 'headphones', 'glasses', 'accessories'];
 const GIFT_LABELS = { case: 'Чехол', cable: 'Провод', strap: 'Ремешок' };
+
+// Базовые товары из products.json. Нужны боту, чтобы предложить менеджеру
+// выбрать товар для отзыва. При изменении products.json обновите названия.
+const BASE_PRODUCT_TITLES = {
+  1: 'Apple Watch S11 46mm',
+  2: 'AirPods Pro 3 LUX 2026',
+  3: 'AirPods 4 (ANC)',
+  4: 'AirPods Pro 2',
+  5: 'Ray-Ban с камерой 4K'
+};
+
+// Черновик отзыва живёт час: менеджер должен успеть выбрать товар.
+const PENDING_REVIEW_TTL_SECONDS = 60 * 60;
+const MAX_REVIEW_TEXT = 2000;
 const MAX_PRODUCT_IMAGES = 6;
 const MAX_MEDIA_BYTES = 2.5 * 1024 * 1024;
 // KV хранит значение до 25 МБ, поэтому видео ограничиваем 20 МБ.
@@ -459,6 +473,168 @@ async function nextCustomId(env) {
   });
 
   return max + 1;
+}
+
+// --- ОТЗЫВЫ ---
+// Отзыв попадает в магазин только одним способом: менеджер пересылает
+// боту реальное сообщение клиента. Бот сохраняет автора пересылки, поэтому
+// в карточке видно, от кого именно отзыв, а не безымянная «накрутка».
+
+function reviewKey(productId, reviewId) {
+  return `review:${productId}:${reviewId}`;
+}
+
+function pendingReviewKey(reviewId) {
+  return `reviewpending:${reviewId}`;
+}
+
+async function listProductReviews(env, productId) {
+  const list = await env.ORDERS_KV.list({ prefix: `review:${productId}:` });
+  const reviews = await Promise.all(list.keys.map(async key => {
+    const review = await env.ORDERS_KV.get(key.name, 'json');
+    return review && typeof review === 'object' ? review : null;
+  }));
+
+  return reviews
+    .filter(Boolean)
+    .sort((a, b) => new Date(b.at || 0) - new Date(a.at || 0));
+}
+
+async function deleteProductReviews(env, productId) {
+  const list = await env.ORDERS_KV.list({ prefix: `review:${productId}:` });
+  await Promise.all(list.keys.map(key => env.ORDERS_KV.delete(key.name)));
+}
+
+// Список товаров для кнопок «к какому товару добавить отзыв».
+// Берём базовые названия и товары из KV, скрытые не показываем.
+async function reviewProductChoices(env) {
+  const hidden = new Set(await getHiddenProducts(env));
+  const overrides = await getProductOverrides(env);
+  const custom = await getCustomProducts(env);
+  const choices = [];
+
+  Object.entries(BASE_PRODUCT_TITLES).forEach(([id, title]) => {
+    if (!hidden.has(String(id))) {
+      const currentTitle = overrides[String(id)]?.title || title;
+      choices.push({ id: String(id), title: currentTitle });
+    }
+  });
+
+  custom.forEach(product => {
+    if (!hidden.has(String(product.id))) {
+      choices.push({ id: String(product.id), title: String(product.title || 'Товар') });
+    }
+  });
+
+  return choices;
+}
+
+function extractForwardOrigin(message) {
+  const origin = message?.forward_origin;
+
+  if (origin) {
+    if (origin.type === 'user' && origin.sender_user) {
+      const user = origin.sender_user;
+      return {
+        author: {
+          id: user.id || null,
+          name: [user.first_name, user.last_name].filter(Boolean).join(' ') || user.username || 'Клиент',
+          username: user.username || ''
+        },
+        kind: 'user',
+        link: ''
+      };
+    }
+
+    if (origin.type === 'hidden_user') {
+      return {
+        author: { id: null, name: origin.sender_user_name || 'Клиент', username: '' },
+        kind: 'hidden_user',
+        link: ''
+      };
+    }
+
+    if (origin.type === 'channel' && origin.chat) {
+      const chat = origin.chat;
+      return {
+        author: { id: chat.id || null, name: chat.title || 'Канал', username: chat.username || '' },
+        kind: 'channel',
+        link: chat.username ? `https://t.me/${chat.username}/${origin.message_id || ''}` : ''
+      };
+    }
+
+    if (origin.type === 'chat' && origin.sender_chat) {
+      const chat = origin.sender_chat;
+      return {
+        author: { id: chat.id || null, name: chat.title || 'Чат', username: chat.username || '' },
+        kind: 'chat',
+        link: ''
+      };
+    }
+  }
+
+  // Старый формат Bot API — на случай, если Telegram пришлёт его.
+  if (message?.forward_from) {
+    const user = message.forward_from;
+    return {
+      author: {
+        id: user.id || null,
+        name: [user.first_name, user.last_name].filter(Boolean).join(' ') || user.username || 'Клиент',
+        username: user.username || ''
+      },
+      kind: 'user',
+      link: ''
+    };
+  }
+
+  if (message?.forward_sender_name) {
+    return {
+      author: { id: null, name: message.forward_sender_name, username: '' },
+      kind: 'hidden_user',
+      link: ''
+    };
+  }
+
+  if (message?.forward_from_chat) {
+    const chat = message.forward_from_chat;
+    return {
+      author: { id: chat.id || null, name: chat.title || 'Канал', username: chat.username || '' },
+      kind: 'channel',
+      link: chat.username && message.forward_from_message_id
+        ? `https://t.me/${chat.username}/${message.forward_from_message_id}`
+        : ''
+    };
+  }
+
+  return null;
+}
+
+function publicReview(review) {
+  return {
+    id: review.id,
+    productId: review.productId,
+    text: review.text,
+    at: review.at,
+    verified: Boolean(review.verified),
+    author: {
+      name: review.author?.name || 'Клиент',
+      username: review.author?.username || ''
+    },
+    source: {
+      type: review.source?.type || 'telegram',
+      link: review.source?.link || ''
+    }
+  };
+}
+
+function reviewAuthorLabel(author) {
+  const name = author?.name || 'Клиент';
+  return author?.username ? `${name} (@${author.username})` : name;
+}
+
+function truncateText(value, max) {
+  const text = String(value || '').replace(/\s+/g, ' ').trim();
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }
 
 function base64ToBytes(value) {
@@ -886,6 +1062,146 @@ async function orderRateLimit(env, userId, orderId) {
   return 0;
 }
 
+async function handleReviewSelection(env, query, reviewId, productId) {
+  const token = managerToken(env);
+  const from = query.from || {};
+
+  if (!isManager(from, env)) {
+    await answerCallback(env, token, query.id, 'Нет прав менеджера', true);
+    return;
+  }
+
+  if (!reviewId || !productId) {
+    await answerCallback(env, token, query.id, 'Не удалось выбрать товар', true);
+    return;
+  }
+
+  const pending = await env.ORDERS_KV.get(pendingReviewKey(reviewId), 'json');
+  if (!pending) {
+    await answerCallback(env, token, query.id, 'Отзыв устарел. Перешлите сообщение клиента заново.', true);
+    return;
+  }
+
+  const choices = await reviewProductChoices(env);
+  const product = choices.find(item => String(item.id) === String(productId));
+  if (!product) {
+    await answerCallback(env, token, query.id, 'Товар не найден или удалён', true);
+    return;
+  }
+
+  const review = {
+    id: pending.id || reviewId,
+    productId: String(productId),
+    text: String(pending.text || '').slice(0, MAX_REVIEW_TEXT),
+    author: pending.author || { name: 'Клиент', username: '' },
+    source: pending.source || {},
+    addedBy: pending.addedBy || {},
+    at: new Date().toISOString(),
+    verified: true
+  };
+
+  await env.ORDERS_KV.put(reviewKey(review.productId, review.id), JSON.stringify(review));
+  await env.ORDERS_KV.delete(pendingReviewKey(reviewId));
+
+  await answerCallback(env, token, query.id, `Отзыв добавлен: ${product.title}`);
+
+  const confirmation = [
+    `✅ Отзыв добавлен к товару «${product.title}».`,
+    `Автор: ${reviewAuthorLabel(review.author)}.`,
+    'Сообщение было переслано из Telegram, поэтому в карточке видно, от кого отзыв.'
+  ].join('\n');
+
+  await editTelegramMessage(
+    env,
+    token,
+    query.message?.chat?.id,
+    query.message?.message_id,
+    confirmation,
+    { inline_keyboard: [] }
+  );
+}
+
+async function handleForwardedReview(env, message, sender, forwarded) {
+  const token = managerToken(env);
+  const chatId = message.chat.id;
+  const reviewText = String(message.text || message.caption || '').trim();
+
+  // Не даём добавить в отзывы собственное сообщение менеджера или бота:
+  // это защита от «накрутки» своими же текстами.
+  if (forwarded.author?.id && isManager({ id: forwarded.author.id }, env)) {
+    await sendTelegram(
+      env,
+      token,
+      chatId,
+      'Это ваше собственное сообщение. Перешлите боту сообщение клиента — тогда автор отзыва сохранится.'
+    );
+    return;
+  }
+
+  if (!reviewText) {
+    await sendTelegram(
+      env,
+      token,
+      chatId,
+      'В пересланном сообщении нет текста. Перешлите текстовый отзыв клиента или добавьте подпись к фото.'
+    );
+    return;
+  }
+
+  const choices = await reviewProductChoices(env);
+  if (!choices.length) {
+    await sendTelegram(env, token, chatId, 'В каталоге нет товаров, к которым можно добавить отзыв.');
+    return;
+  }
+
+  const reviewId = crypto.randomUUID();
+  const pending = {
+    id: reviewId,
+    text: reviewText.slice(0, MAX_REVIEW_TEXT),
+    author: forwarded.author,
+    source: {
+      type: forwarded.kind || 'telegram',
+      link: forwarded.link || '',
+      chatId,
+      messageId: message.message_id,
+      date: message.date || null
+    },
+    addedBy: {
+      id: sender.id || null,
+      name: sender.first_name || '',
+      username: sender.username || ''
+    },
+    createdAt: new Date().toISOString()
+  };
+
+  await env.ORDERS_KV.put(
+    pendingReviewKey(reviewId),
+    JSON.stringify(pending),
+    { expirationTtl: PENDING_REVIEW_TTL_SECONDS }
+  );
+
+  const keyboard = {
+    inline_keyboard: choices.slice(0, 40).map(product => [{
+      text: truncateText(product.title, 48),
+      callback_data: `rvsel:${reviewId}:${product.id}`
+    }])
+  };
+
+  const prompt = [
+    '📝 Отзыв из Telegram',
+    `Автор: ${reviewAuthorLabel(forwarded.author)}`,
+    forwarded.kind === 'user'
+      ? 'Сообщение переслано из личного чата — автор настоящий.'
+      : 'Сообщение переслано из Telegram.',
+    '',
+    `«${truncateText(reviewText, 500)}»`,
+    '',
+    'К какому товару добавить отзыв?'
+  ].join('\n');
+
+  await sendTelegram(env, token, chatId, prompt, keyboard);
+}
+
 async function handleCallbackQuery(env, query) {
   const token = managerToken(env);
   const from = query.from || {};
@@ -894,6 +1210,11 @@ async function handleCallbackQuery(env, query) {
   const prefix = parts[0];
   const nextStatus = parts[1];
   const orderId = parts.slice(2).join(':');
+
+  if (prefix === 'rvsel') {
+    await handleReviewSelection(env, query, parts[1] || '', parts.slice(2).join(':'));
+    return;
+  }
 
   if (prefix !== 'order' || !orderId) {
     await answerCallback(env, token, query.id, 'Неизвестная команда', true);
@@ -960,6 +1281,15 @@ async function handleTelegramUpdate(env, update) {
   if (senderId && !sender.is_bot) {
     await registerBotUser(env, senderId, sender);
   }
+
+  // Отзывы: менеджер пересылает боту реальное сообщение клиента.
+  // Бот сохраняет автора пересылки и предлагает выбрать товар.
+  const forwarded = extractForwardOrigin(message);
+  if (forwarded && isManager(sender, env)) {
+    await handleForwardedReview(env, message, sender, forwarded);
+    return;
+  }
+
   if (text && senderId && !sender.is_bot) {
     await appendCustomerMessage(
       env,
@@ -997,13 +1327,22 @@ async function handleTelegramUpdate(env, update) {
     reply = 'Ваши заказы и статусы доставки — в мини-приложении. Откройте кнопкой ниже.';
     keyboard = ordersKeyboard;
   } else {
-    reply = [
+    const helpLines = [
       'Помогу с заказом:',
       `• Написать менеджеру: @${MANAGER_USERNAME}`,
       '• Открыть магазин — кнопка ниже.',
       '',
       'Команды: /start — магазин, /catalog — каталог, /orders — заказы, /help — помощь.'
-    ].join('\n');
+    ];
+
+    if (isManager(sender, env)) {
+      helpLines.push(
+        '',
+        'Менеджеру: чтобы добавить отзыв, перешлите боту сообщение клиента — бот покажет автора и предложит выбрать товар.'
+      );
+    }
+
+    reply = helpLines.join('\n');
   }
 
   await sendTelegram(env, managerToken(env), message.chat.id, reply, keyboard);
@@ -1049,6 +1388,16 @@ export default {
       const custom = await getCustomProducts(env);
       custom.sort((a, b) => Number(a.id) - Number(b.id));
       return json({ products: custom });
+    }
+
+    // Публичные отзывы по товару. В магазине показываем только отзывы,
+    // добавленные менеджером пересылкой реального сообщения в Telegram.
+    if (url.pathname === '/reviews' && request.method === 'GET') {
+      const productId = String(url.searchParams.get('product') || '').trim();
+      if (!/^\d{1,12}$/.test(productId)) return json({ reviews: [], count: 0 });
+
+      const reviews = await listProductReviews(env, productId);
+      return json({ reviews: reviews.map(publicReview), count: reviews.length });
     }
 
     // Фото товара из KV: /media/<uuid>. Отдаём с длинным кешем.
@@ -1293,6 +1642,7 @@ export default {
         await env.ORDERS_KV.delete(stockKey(productId));
         await env.ORDERS_KV.delete(productKey(productId));
         await Promise.all(watches.keys.map(key => env.ORDERS_KV.delete(key.name)));
+        await deleteProductReviews(env, productId);
         return json({ ok: true, hidden: true });
       }
 
@@ -1309,6 +1659,7 @@ export default {
       await env.ORDERS_KV.delete(stockKey(productId));
       await env.ORDERS_KV.delete(productKey(productId));
       await Promise.all(watches.keys.map(key => env.ORDERS_KV.delete(key.name)));
+      await deleteProductReviews(env, productId);
 
       return json({ ok: true });
     }

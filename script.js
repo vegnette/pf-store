@@ -94,6 +94,13 @@ let ordersLoading = false;
 const modalStack = [];
 let descRequest = null;
 
+// --- ОТЗЫВЫ ТОВАРА ---
+// Кеш по ID товара. Отзывы приходят из Worker и только от менеджера,
+// который переслал боту реальное сообщение клиента.
+const productReviews = new Map();
+const productReviewsRequests = new Map();
+let reviewsModalProduct = null;
+
 // --- ЭФФЕКТЫ ---
 let catalogAnimated = false;
 const soundState = {
@@ -1556,6 +1563,9 @@ function closeModal(target) {
   el.setAttribute('aria-hidden', 'true');
   if (el.id === 'productModal') {
     el.querySelectorAll('video').forEach(video => video.pause());
+  }
+  if (el.id === 'reviewsModal') {
+    reviewsModalProduct = null;
   }
   const index = modalStack.indexOf(el);
   if (index !== -1) modalStack.splice(index, 1);
@@ -3310,6 +3320,183 @@ function closeLightbox() {
 }
 
 // ============================================================
+// ОТЗЫВЫ ТОВАРА
+// ============================================================
+
+function updateProductReviewsButton(productId, count) {
+  if (String(currentProductId) !== String(productId)) return;
+
+  const countEl = document.getElementById('productReviewsCount');
+  if (countEl) countEl.textContent = String(count);
+
+  const btn = document.getElementById('productReviewsBtn');
+  if (btn) {
+    btn.classList.toggle('has-reviews', count > 0);
+    btn.setAttribute('aria-label', `Отзывы о товаре: ${count}`);
+  }
+}
+
+async function fetchProductReviews(productId, { force = false } = {}) {
+  const key = String(productId);
+
+  if (!force && productReviews.has(key)) return productReviews.get(key);
+
+  if (!ORDERS_ENDPOINT) {
+    productReviews.set(key, []);
+    return [];
+  }
+
+  if (productReviewsRequests.has(key)) return productReviewsRequests.get(key);
+
+  const request = fetch(`${ORDERS_ENDPOINT}/reviews?product=${encodeURIComponent(key)}`, {
+    headers: { Accept: 'application/json' }
+  })
+    .then(response => {
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      return response.json();
+    })
+    .then(data => {
+      const reviews = Array.isArray(data?.reviews) ? data.reviews : [];
+      productReviews.set(key, reviews);
+      return reviews;
+    })
+    .catch(() => productReviews.get(key) || [])
+    .finally(() => {
+      productReviewsRequests.delete(key);
+    });
+
+  productReviewsRequests.set(key, request);
+  return request;
+}
+
+function refreshProductReviews(productId) {
+  const key = String(productId);
+  const cached = productReviews.get(key);
+  updateProductReviewsButton(key, Array.isArray(cached) ? cached.length : 0);
+
+  fetchProductReviews(key, { force: true }).then(reviews => {
+    updateProductReviewsButton(key, reviews.length);
+
+    if (
+      reviewsModalProduct &&
+      String(reviewsModalProduct.id) === key &&
+      document.getElementById('reviewsModal')?.classList.contains('active')
+    ) {
+      renderProductReviewsModal(key, reviews);
+    }
+  });
+}
+
+function formatReviewDate(value) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleDateString('ru-RU', { day: 'numeric', month: 'long', year: 'numeric' });
+}
+
+function reviewInitials(name) {
+  const initials = String(name || 'Клиент')
+    .trim()
+    .split(/\s+/)
+    .slice(0, 2)
+    .map(part => part[0] || '')
+    .join('')
+    .toUpperCase();
+
+  return initials || 'К';
+}
+
+function renderReviewCard(review) {
+  const author = review?.author || {};
+  const name = author.name || 'Клиент';
+  const username = author.username ? `@${author.username}` : '';
+  const date = formatReviewDate(review?.at);
+  const sourceLink = /^https:\/\/t\.me\//i.test(review?.source?.link || '')
+    ? review.source.link
+    : '';
+
+  return `
+    <article class="product-review-card">
+      <div class="product-review-head">
+        <div class="product-review-avatar" aria-hidden="true">${escapeHtml(reviewInitials(name))}</div>
+        <div class="product-review-author">
+          <div class="product-review-name">${escapeHtml(name)}</div>
+          <div class="product-review-meta">
+            <span>${username ? escapeHtml(username) : 'клиент магазина'}</span>
+            ${date ? `<span>·</span><time datetime="${escapeHtml(review.at || '')}">${escapeHtml(date)}</time>` : ''}
+          </div>
+        </div>
+      </div>
+      <div class="product-review-badge">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>
+        ${review?.verified ? 'Проверенный отзыв из Telegram' : 'Отзыв из Telegram'}
+      </div>
+      <p class="product-review-text">${escapeHtml(review?.text || '')}</p>
+      ${sourceLink ? `<a class="product-review-source" href="${escapeHtml(sourceLink)}" target="_blank" rel="noopener">Открыть источник в Telegram</a>` : ''}
+    </article>`;
+}
+
+function renderProductReviewsModal(productId, reviews, { loading = false } = {}) {
+  const body = document.getElementById('reviewsBody');
+  if (!body) return;
+
+  if (loading && !reviews.length) {
+    body.innerHTML = '<div class="product-reviews-loading">Загружаем отзывы…</div>';
+    return;
+  }
+
+  if (!reviews.length) {
+    body.innerHTML = `
+      <div class="product-reviews-empty">
+        <div class="product-reviews-empty-icon" aria-hidden="true">💬</div>
+        <div class="product-reviews-empty-title">Пока нет отзывов</div>
+        <p>Здесь появятся только настоящие отзывы клиентов. Менеджер добавляет их, пересылая боту сообщение из Telegram — автор и текст сохраняются.</p>
+      </div>`;
+    return;
+  }
+
+  body.innerHTML = `
+    <div class="product-reviews-summary">
+      <span class="product-reviews-summary-count">${reviews.length}</span>
+      <span>${plural(reviews.length, 'отзыв', 'отзыва', 'отзывов')} от клиентов</span>
+    </div>
+    <div class="product-reviews-list">
+      ${reviews.map(renderReviewCard).join('')}
+    </div>
+    <div class="product-reviews-trust">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path><path d="m9 12 2 2 4-4"></path></svg>
+      <span>Отзывы добавляет менеджер только пересылкой реального сообщения из Telegram. Поэтому в карточке видно, от кого отзыв.</span>
+    </div>`;
+}
+
+function openProductReviews(product) {
+  if (!product) return;
+
+  reviewsModalProduct = product;
+
+  const subtitle = document.getElementById('reviewsSubtitle');
+  if (subtitle) subtitle.textContent = product.title;
+
+  const cached = productReviews.get(String(product.id));
+  renderProductReviewsModal(product.id, Array.isArray(cached) ? cached : [], {
+    loading: !Array.isArray(cached)
+  });
+
+  openModal('reviewsModal');
+  playSound('tap');
+  triggerHaptic('selection');
+
+  fetchProductReviews(product.id, { force: true }).then(reviews => {
+    if (!reviewsModalProduct || String(reviewsModalProduct.id) !== String(product.id)) return;
+
+    updateProductReviewsButton(product.id, reviews.length);
+
+    if (document.getElementById('reviewsModal')?.classList.contains('active')) {
+      renderProductReviewsModal(product.id, reviews);
+    }
+  });
+}
+
+// ============================================================
 // КАРТОЧКА ТОВАРА
 // ============================================================
 
@@ -3448,6 +3635,10 @@ function openProduct(id) {
   addRecentProduct(product.id);
   renderSimilar(product);
   updateProductSeo(product);
+
+  const reviewsBtn = document.getElementById('productReviewsBtn');
+  if (reviewsBtn) reviewsBtn.onclick = () => openProductReviews(product);
+  refreshProductReviews(product.id);
 
   const managerBtn = document.getElementById('askManagerBtn');
   if (managerBtn) managerBtn.onclick = () => openManagerChat(product);
@@ -5598,6 +5789,7 @@ function bindEvents() {
   // Закрытие модалок
   document.getElementById('closeCart')?.addEventListener('click', () => closeModal('cartModal'));
   document.getElementById('closeProduct')?.addEventListener('click', () => closeModal('productModal'));
+  document.getElementById('closeReviews')?.addEventListener('click', () => closeModal('reviewsModal'));
   document.getElementById('closeInfo')?.addEventListener('click', () => closeModal('infoModal'));
   document.getElementById('closeFilter')?.addEventListener('click', () => closeModal('filterModal'));
 

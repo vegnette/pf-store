@@ -704,6 +704,13 @@
         <div class="product-actions">
           <button class="btn-primary" id="addToCart">В КОРЗИНУ</button>
         </div>
+        <button class="btn-reviews" id="productReviewsBtn" type="button">
+          <span class="btn-reviews-label">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>
+            ОТЗЫВЫ
+          </span>
+          <span class="btn-reviews-count" id="productReviewsCount">0</span>
+        </button>
         <button class="btn-stock-notify" id="stockNotifyBtn" type="button" hidden>СООБЩИТЬ О ПОСТУПЛЕНИИ</button>
         <div class="stock-editor" id="stockEditor" hidden>
           <span class="stock-editor-label">НАЛИЧИЕ · МЕНЕДЖЕР</span>
@@ -735,6 +742,19 @@
         </div>
         <button type="button" class="buybar-btn" id="buyBarAdd">В КОРЗИНУ</button>
       </div>
+    </div>
+  </div>
+
+  <div class="modal" id="reviewsModal" role="dialog" aria-modal="true" aria-labelledby="reviewsTitle">
+    <div class="modal-content reviews-modal">
+      <div class="modal-header reviews-header">
+        <div>
+          <h2 id="reviewsTitle">ОТЗЫВЫ</h2>
+          <div class="reviews-subtitle" id="reviewsSubtitle">О товаре</div>
+        </div>
+        <button class="modal-close" id="closeReviews" aria-label="Закрыть отзывы">✕</button>
+      </div>
+      <div class="reviews-body" id="reviewsBody"></div>
     </div>
   </div>
 
