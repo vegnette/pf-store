@@ -764,14 +764,31 @@ button.about-step:focus-visible { outline: 2px solid var(--accent); outline-offs
 }
 .product-gallery::-webkit-scrollbar { display: none; }
 
-.product-gallery img { 
-  flex: 0 0 100%; 
-  width: 100%; 
-  height: 100%; 
-  object-fit: contain; /* Чтобы фото целиком влезало */
-  scroll-snap-align: start; 
-  cursor: zoom-in; 
-  background: #000; /* Фон черный, чтобы не было белых полос */
+.product-slide {
+  flex: 0 0 100%;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  scroll-snap-align: start;
+  background: #000;
+}
+
+.product-slide img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  cursor: zoom-in;
+}
+
+.product-slide video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  background: #000;
 }
 
 .gallery-fab-group {
@@ -835,7 +852,7 @@ button.about-step:focus-visible { outline: 2px solid var(--accent); outline-offs
 
 .gallery-counter {
   position: absolute;
-  top: max(16px, env(safe-area-inset-top));
+  top: calc(max(16px, env(safe-area-inset-top)) + 52px);
   right: 16px;
   z-index: 10;
   background: rgba(0, 0, 0, 0.6);
@@ -862,20 +879,6 @@ button.about-step:focus-visible { outline: 2px solid var(--accent); outline-offs
 .gallery-thumbs[hidden] { display: none; }
 .gallery-thumbs::-webkit-scrollbar { display: none; }
 
-/* Видео товара перед галереей */
-.product-video {
-  padding: 10px 16px;
-  background: #000;
-}
-.product-video[hidden] { display: none; }
-.product-video video {
-  display: block;
-  width: 100%;
-  max-height: 62vh;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  border-radius: var(--radius);
-  background: #000;
-}
 .gallery-thumb {
   flex: 0 0 48px;
   width: 48px;
@@ -885,11 +888,23 @@ button.about-step:focus-visible { outline: 2px solid var(--accent); outline-offs
   border: 1px solid rgba(255, 255, 255, 0.16);
   background: #111;
   overflow: hidden;
+  position: relative;
   cursor: pointer;
   opacity: 0.62;
   transition: opacity 0.2s, border-color 0.2s, transform 0.15s;
 }
 .gallery-thumb img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.gallery-thumb-play {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.34);
+  color: #fff;
+  font-size: 14px;
+  pointer-events: none;
+}
 .gallery-thumb.active { opacity: 1; border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
 .gallery-thumb:active { transform: scale(0.94); }
 

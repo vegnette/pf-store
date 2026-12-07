@@ -3331,62 +3331,77 @@ function openProduct(id) {
   if (!modal || !gallery || !dotsContainer || !counter || !badges || !descEl) return;
 
   const images = getProductImages(product);
+  const hasVideo = Boolean(product.video);
+  const slides = [
+    ...(hasVideo ? [{ type: 'video', src: product.video, poster: images[0] || '' }] : []),
+    ...images.map(src => ({ type: 'image', src }))
+  ];
+  const videoIndex = hasVideo ? 0 : -1;
 
-  // Галерея
-  gallery.innerHTML = images.map((src, index) => `
-    <img src="${src}" alt="${escapeHtml(product.title)} — фото ${index + 1}"
-         width="820" height="820" loading="${index === 0 ? 'eager' : 'lazy'}" decoding="async" data-index="${index}"
-         onerror="imageFallback(this)">
-  `).join('');
+  // Галерея: видео — первый слайд, дальше фото.
+  gallery.innerHTML = slides.map((slide, index) => {
+    if (slide.type === 'video') {
+      return `
+        <div class="product-slide product-slide--video">
+          <video controls playsinline webkit-playsinline preload="metadata"
+                 poster="${escapeHtml(slide.poster)}" data-index="${index}">
+            <source src="${escapeHtml(slide.src)}">
+          </video>
+        </div>`;
+    }
 
-  gallery.querySelectorAll('img').forEach(img => {
+    const photoNumber = index + 1 - (hasVideo ? 1 : 0);
+    return `
+      <div class="product-slide">
+        <img src="${escapeHtml(slide.src)}" alt="${escapeHtml(product.title)} — фото ${photoNumber}"
+             width="820" height="820" loading="${index === 0 ? 'eager' : 'lazy'}" decoding="async" data-index="${index}"
+             onerror="imageFallback(this)">
+      </div>`;
+  }).join('');
+
+  gallery.querySelectorAll('.product-slide img').forEach(img => {
     img.addEventListener('click', () => openLightbox(img.src, img.alt));
   });
 
-  dotsContainer.innerHTML = images.length > 1
-    ? images.map((_, index) => `<button type="button" class="gallery-dot ${index === 0 ? 'active' : ''}" data-index="${index}" aria-label="Фото ${index + 1}"></button>`).join('')
+  dotsContainer.innerHTML = slides.length > 1
+    ? slides.map((slide, index) => {
+        const label = slide.type === 'video' ? 'Видео' : `Фото ${index + 1 - (hasVideo ? 1 : 0)}`;
+        return `<button type="button" class="gallery-dot ${index === 0 ? 'active' : ''}" data-index="${index}" aria-label="${label}"></button>`;
+      }).join('')
     : '';
 
-  counter.hidden = images.length <= 1;
-  counter.textContent = images.length > 1 ? `1 / ${images.length}` : '';
+  counter.hidden = slides.length <= 1;
+  counter.textContent = slides.length > 1 ? `1 / ${slides.length}` : '';
 
-  // Миниатюры под галереей — только если фото больше одного
+  // Миниатюры под галереей — включая видео.
   if (thumbsContainer) {
-    thumbsContainer.hidden = images.length <= 1;
-    thumbsContainer.innerHTML = images.length > 1
-      ? images.map((src, index) => `
-        <button type="button" class="gallery-thumb ${index === 0 ? 'active' : ''}" data-index="${index}"
-                role="tab" aria-selected="${index === 0}" aria-label="Фото ${index + 1}">
-          <img src="${src}" alt="" width="820" height="820" loading="lazy" decoding="async"
-               onerror="imageFallback(this)">
-        </button>`).join('')
+    thumbsContainer.hidden = slides.length <= 1;
+    thumbsContainer.innerHTML = slides.length > 1
+      ? slides.map((slide, index) => {
+          const poster = slide.type === 'video' ? slide.poster : slide.src;
+          const label = slide.type === 'video' ? 'Видео' : `Фото ${index + 1 - (hasVideo ? 1 : 0)}`;
+          return `
+            <button type="button" class="gallery-thumb ${index === 0 ? 'active' : ''} ${slide.type === 'video' ? 'gallery-thumb--video' : ''}" data-index="${index}"
+                    role="tab" aria-selected="${index === 0}" aria-label="${label}">
+              ${poster ? `<img src="${escapeHtml(poster)}" alt="" width="820" height="820" loading="lazy" decoding="async"
+                   onerror="imageFallback(this)">` : ''}
+              ${slide.type === 'video' ? '<span class="gallery-thumb-play" aria-hidden="true">▶</span>' : ''}
+            </button>`;
+        }).join('')
       : '';
   }
 
   const dots = Array.from(dotsContainer.querySelectorAll('.gallery-dot'));
   const thumbs = thumbsContainer ? Array.from(thumbsContainer.querySelectorAll('.gallery-thumb')) : [];
+  const videos = Array.from(gallery.querySelectorAll('video'));
   let currentIndex = 0;
-
-  // Видео товара — отдельным блоком перед галереей.
-  const videoContainer = document.getElementById('productVideo');
-  if (videoContainer) {
-    if (product.video) {
-      videoContainer.hidden = false;
-      videoContainer.innerHTML = `
-        <video controls playsinline preload="metadata" poster="${escapeHtml(images[0] || '')}">
-          <source src="${escapeHtml(product.video)}">
-        </video>`;
-    } else {
-      videoContainer.hidden = true;
-      videoContainer.innerHTML = '';
-    }
-  }
 
   gallery.onscroll = () => {
     const width = gallery.clientWidth || 1;
-    const index = Math.max(0, Math.min(images.length - 1, Math.round(gallery.scrollLeft / width)));
+    const index = Math.max(0, Math.min(slides.length - 1, Math.round(gallery.scrollLeft / width)));
     if (index !== currentIndex) {
       currentIndex = index;
+      if (index !== videoIndex) videos.forEach(video => video.pause());
       if (thumbsContainer && thumbs[index]) {
         const thumb = thumbs[index];
         thumbsContainer.scrollTo({
@@ -3400,7 +3415,7 @@ function openProduct(id) {
       thumb.classList.toggle('active', i === index);
       thumb.setAttribute('aria-selected', String(i === index));
     });
-    if (images.length > 1) counter.textContent = `${index + 1} / ${images.length}`;
+    if (slides.length > 1) counter.textContent = `${index + 1} / ${slides.length}`;
   };
 
   dots.forEach(dot => {
