@@ -101,9 +101,20 @@ const productReviews = new Map();
 const productReviewsRequests = new Map();
 let reviewsModalProduct = null;
 
+// --- АНАЛИТИКА ВОРОНКИ ---
+// События копятся в очереди и уходят пачками, чтобы не тратить лимит
+// запросов и записей KV на каждый клик. Сбой аналитики не влияет на магазин.
+const ANALYTICS_TRACK_URL = ORDERS_ENDPOINT ? `${ORDERS_ENDPOINT}/track` : '';
+const ANALYTICS_VISITOR_KEY = 'pf_visitor_id';
+const ANALYTICS_FLUSH_DELAY = 6000;
+const ANALYTICS_MAX_QUEUE = 60;
+const analyticsQueue = [];
+const analyticsRecent = new Map();
+let analyticsTimer = null;
+let analyticsReady = false;
+
 // --- ЭФФЕКТЫ ---
-let catalogAnimated = false;
-const soundState = {
+let catalogAnimated = false;const soundState = {
   enabled: localStorage.getItem('pf_sound') !== 'off',
   ctx: null
 };
@@ -131,6 +142,92 @@ function escapeHtml(value) {
 function formatPrice(value) {
   const num = Number(value);
   return `${(Number.isFinite(num) ? Math.round(num) : 0).toLocaleString('ru-RU')} ₽`;
+}
+
+// --- АНАЛИТИКА ВОРОНКИ: ОТПРАВКА ---
+
+function getAnalyticsVisitorId() {
+  try {
+    const stored = localStorage.getItem(ANALYTICS_VISITOR_KEY);
+    if (stored && /^[a-f0-9-]{8,36}$/i.test(stored)) return stored;
+
+    const bytes = new Uint8Array(16);
+    if (window.crypto?.getRandomValues) window.crypto.getRandomValues(bytes);
+    else for (let index = 0; index < bytes.length; index += 1) bytes[index] = Math.floor(Math.random() * 256);
+
+    const id = [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('');
+    localStorage.setItem(ANALYTICS_VISITOR_KEY, id);
+    return id;
+  } catch (error) {
+    return '';
+  }
+}
+
+function scheduleAnalyticsFlush() {
+  if (analyticsTimer) return;
+  analyticsTimer = setTimeout(() => {
+    analyticsTimer = null;
+    flushAnalytics();
+  }, ANALYTICS_FLUSH_DELAY);
+}
+
+function flushAnalytics() {
+  if (!ANALYTICS_TRACK_URL || !analyticsQueue.length) return;
+
+  const events = analyticsQueue.splice(0, 40);
+  const payload = JSON.stringify({
+    visitorId: getAnalyticsVisitorId(),
+    initData: tg?.initData || '',
+    events
+  });
+
+  try {
+    // На закрытии страницы обычный fetch может не успеть — используем beacon.
+    if (document.visibilityState === 'hidden' && navigator.sendBeacon) {
+      const blob = new Blob([payload], { type: 'application/json' });
+      if (navigator.sendBeacon(ANALYTICS_TRACK_URL, blob)) return;
+    }
+
+    fetch(ANALYTICS_TRACK_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: payload,
+      keepalive: true
+    }).catch(() => {});
+  } catch (error) {
+    // Аналитика не должна мешать покупке.
+  }
+}
+
+function trackEvent(name, productId = '') {
+  if (!ANALYTICS_TRACK_URL) return;
+
+  const id = productId === null || productId === undefined ? '' : String(productId);
+
+  // Повторные открытия одной карточки в течение минуты — один просмотр.
+  if (name === 'product_view') {
+    const key = `${name}:${id}`;
+    const now = Date.now();
+    if (now - (analyticsRecent.get(key) || 0) < 60 * 1000) return;
+    analyticsRecent.set(key, now);
+    if (analyticsRecent.size > 200) analyticsRecent.clear();
+  }
+
+  analyticsQueue.push({ name, productId: id, at: new Date().toISOString() });
+  if (analyticsQueue.length > ANALYTICS_MAX_QUEUE) analyticsQueue.shift();
+  scheduleAnalyticsFlush();
+}
+
+function initAnalytics() {
+  if (analyticsReady) return;
+  analyticsReady = true;
+
+  getAnalyticsVisitorId();
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') flushAnalytics();
+  });
+  window.addEventListener('pagehide', flushAnalytics);
 }
 
 function plural(number, one, few, many) {
@@ -488,6 +585,7 @@ function toggleFavorite(id) {
   } else {
     favorites.push(Number(id));
     rememberFavoritePrice(id, product.price);
+    trackEvent('favorite_add', id);
   }
 
   saveFavorites();
@@ -1092,6 +1190,8 @@ function copyText(text) {
 
 function shareProduct(product) {
   if (!product) return;
+
+  trackEvent('share_product', product.id);
 
   const url = `${location.origin}${location.pathname}?product=${product.id}`;
   const text = `${product.title} — ${formatPrice(product.price)}`;
@@ -1701,6 +1801,7 @@ function initBackButton() {
 }
 
 function openCart() {
+  trackEvent('cart_open');
   renderCartItems();
   openModal('cartModal');
   playSound('tap');
@@ -3471,6 +3572,8 @@ function renderProductReviewsModal(productId, reviews, { loading = false } = {})
 function openProductReviews(product) {
   if (!product) return;
 
+  trackEvent('review_open', product.id);
+
   reviewsModalProduct = product;
 
   const subtitle = document.getElementById('reviewsSubtitle');
@@ -3497,12 +3600,156 @@ function openProductReviews(product) {
 }
 
 // ============================================================
-// КАРТОЧКА ТОВАРА
+// АНАЛИТИКА ВОРОНКИ (МЕНЕДЖЕР)
 // ============================================================
 
+function analyticsPct(value) {
+  return `${Math.max(0, Math.min(100, Math.round(Number(value) || 0)))}%`;
+}
+
+function formatAnalyticsDayKey(dateKey) {
+  const parts = String(dateKey || '').split('-');
+  return parts.length === 3 ? `${parts[2]}.${parts[1]}` : String(dateKey || '');
+}
+
+function renderAnalytics(stats) {
+  const body = document.getElementById('analyticsBody');
+  if (!body) return;
+
+  const funnel = stats?.funnel || {};
+  const conversion = stats?.conversion || {};
+  const events = stats?.events || {};
+  const daily = Array.isArray(stats?.daily) ? stats.daily : [];
+  const stages = [
+    { key: 'view', icon: '👀', label: 'Смотрели товар' },
+    { key: 'cart', icon: '🛒', label: 'Добавили в корзину' },
+    { key: 'checkout', icon: '📝', label: 'Начали оформление' },
+    { key: 'order', icon: '✅', label: 'Оформили заказ' }
+  ];
+  const maxStage = Math.max(1, ...stages.map(stage => Number(funnel[stage.key]) || 0));
+  const rates = [
+    ['Просмотр → корзина', conversion.viewToCart],
+    ['Корзина → оформление', conversion.cartToCheckout],
+    ['Оформление → заказ', conversion.checkoutToOrder],
+    ['Просмотр → заказ', conversion.viewToOrder]
+  ];
+  const top = (Array.isArray(stats?.products) ? stats.products : []).slice(0, 5).map(item => {
+    const product = products.find(entry => String(entry.id) === String(item.id));
+    return {
+      title: product?.title || `Товар ${item.id}`,
+      view: Number(item.view) || 0,
+      cart: Number(item.cart) || 0,
+      order: Number(item.order) || 0
+    };
+  });
+
+  const hasData = (Number(funnel.view) || 0) > 0 || (Number(events.order_created) || 0) > 0;
+
+  if (!hasData) {
+    body.innerHTML = `
+      <div class="analytics-empty">
+        <div class="analytics-empty-icon">📊</div>
+        <div class="analytics-empty-title">Пока нет данных</div>
+        <p>Откройте пару карточек товара и добавьте что-нибудь в корзину — цифры появятся здесь в течение минуты.</p>
+      </div>
+      <button type="button" class="analytics-refresh" data-analytics-refresh>ОБНОВИТЬ</button>
+    `;
+    return;
+  }
+
+  body.innerHTML = `
+    <div class="analytics-period">
+      Воронка за ${Number(stats?.period?.days) || 7} дн.
+      <span>${escapeHtml(formatAnalyticsDayKey(stats?.period?.from))} — ${escapeHtml(formatAnalyticsDayKey(stats?.period?.to))}</span>
+    </div>
+    <div class="analytics-stages">
+      ${stages.map(stage => {
+        const value = Number(funnel[stage.key]) || 0;
+        const width = Math.max(4, Math.round((value / maxStage) * 100));
+        return `
+          <div class="analytics-stage">
+            <div class="analytics-stage-head">
+              <span class="analytics-stage-label">${stage.icon} ${escapeHtml(stage.label)}</span>
+              <span class="analytics-stage-value">${value}</span>
+            </div>
+            <div class="analytics-stage-track">
+              <span class="analytics-stage-fill" style="width:${width}%"></span>
+            </div>
+          </div>`;
+      }).join('')}
+    </div>
+    <div class="analytics-rates">
+      ${rates.map(([label, value]) => `
+        <div class="analytics-rate">
+          <span class="analytics-rate-value">${analyticsPct(value)}</span>
+          <span class="analytics-rate-label">${escapeHtml(label)}</span>
+        </div>`).join('')}
+    </div>
+    <div class="analytics-section-title">ПО ДНЯМ</div>
+    <div class="analytics-days">
+      ${daily.map(day => `
+        <div class="analytics-day">
+          <span class="analytics-day-date">${escapeHtml(formatAnalyticsDayKey(day.date))}</span>
+          <span class="analytics-day-stats">👀 ${Number(day.funnel?.view) || 0} · 🛒 ${Number(day.funnel?.cart) || 0} · ✅ ${Number(day.funnel?.order) || 0}</span>
+        </div>`).join('')}
+    </div>
+    ${top.length ? `
+      <div class="analytics-section-title">ТОП ТОВАРОВ</div>
+      <div class="analytics-top">
+        ${top.map((item, index) => `
+          <div class="analytics-top-item">
+            <span class="analytics-top-rank">${index + 1}</span>
+            <div class="analytics-top-info">
+              <div class="analytics-top-title">${escapeHtml(item.title)}</div>
+              <div class="analytics-top-meta">${item.view} ${plural(item.view, 'просмотр', 'просмотра', 'просмотров')} · ${item.cart} в корзине · ${item.order} ${plural(item.order, 'заказ', 'заказа', 'заказов')}</div>
+            </div>
+          </div>`).join('')}
+      </div>` : ''}
+    <button type="button" class="analytics-refresh" data-analytics-refresh>ОБНОВИТЬ</button>
+  `;
+}
+
+async function loadAnalytics() {
+  const body = document.getElementById('analyticsBody');
+  if (body) body.innerHTML = '<div class="analytics-loading">Считаем воронку…</div>';
+
+  try {
+    const initData = encodeURIComponent(tg?.initData || '');
+    const response = await fetch(`${ORDERS_ENDPOINT}/stats?days=7&initData=${initData}`, { cache: 'no-store' });
+    if (!response.ok) throw new Error(`stats_${response.status}`);
+    renderAnalytics(await response.json());
+  } catch (error) {
+    if (body) {
+      body.innerHTML = `
+        <div class="analytics-empty">
+          <div class="analytics-empty-icon">🔒</div>
+          <div class="analytics-empty-title">Аналитика недоступна</div>
+          <p>Она открывается только менеджеру из Telegram-бота. Запустите магазин кнопкой в боте и попробуйте снова.</p>
+        </div>`;
+    }
+  }
+}
+
+function openAnalytics() {
+  if (!isManager) {
+    showToast('Аналитика доступна только менеджеру', 'error');
+    return;
+  }
+
+  openModal('analyticsModal');
+  playSound('tap');
+  triggerHaptic('selection');
+  loadAnalytics();
+}
+
+// ============================================================
+// КАРТОЧКА ТОВАРА
+// ============================================================
 function openProduct(id) {
   const product = products.find(p => Number(p.id) === Number(id));
   if (!product) return;
+
+  trackEvent('product_view', product.id);
 
   playSound('tap');
   triggerHaptic('selection');
@@ -4612,6 +4859,8 @@ function addToCart(id) {
     setTimeout(() => cartIcon.classList.remove('cart-bounce'), 500);
   }
 
+  trackEvent('add_to_cart', product.id);
+
   return true;
 }
 
@@ -5007,6 +5256,8 @@ function openCheckout() {
   prefillCheckoutForm();
   updateStoreStatus();
   saveCartSnapshot();
+
+  trackEvent('checkout_start');
 
   closeModal('cartModal');
   openModal('checkoutModal');
@@ -5790,6 +6041,11 @@ function bindEvents() {
   document.getElementById('closeCart')?.addEventListener('click', () => closeModal('cartModal'));
   document.getElementById('closeProduct')?.addEventListener('click', () => closeModal('productModal'));
   document.getElementById('closeReviews')?.addEventListener('click', () => closeModal('reviewsModal'));
+  document.getElementById('closeAnalytics')?.addEventListener('click', () => closeModal('analyticsModal'));
+  document.getElementById('openAnalyticsBtn')?.addEventListener('click', openAnalytics);
+  document.getElementById('analyticsBody')?.addEventListener('click', event => {
+    if (event.target.closest('[data-analytics-refresh]')) loadAnalytics();
+  });
   document.getElementById('closeInfo')?.addEventListener('click', () => closeModal('infoModal'));
   document.getElementById('closeFilter')?.addEventListener('click', () => closeModal('filterModal'));
 
@@ -6191,6 +6447,7 @@ document.addEventListener('DOMContentLoaded', () => {
   initTelegram();
   initTelegramBanner();
   initPwa();
+  initAnalytics();
   initSearchMotion();
   initTrustMarquee();
   initCardSpotlight();

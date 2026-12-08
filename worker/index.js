@@ -73,6 +73,31 @@ const MAX_VIDEO_BYTES = 20 * 1024 * 1024;
 // Защита от спама: один новый заказ на покупателя за 90 секунд.
 const NEW_ORDER_COOLDOWN_MS = 90 * 1000;
 
+// --- АНАЛИТИКА ВОРОНКИ ---
+// Мини-приложение присылает события пачками, а Worker складывает их в
+// дневной агрегат `stats:<дата>`. Это дешевле, чем писать в KV на каждый клик,
+// и не хранит ничего лишнего: только счётчики и обезличенные ID посетителей.
+const ANALYTICS_EVENTS = [
+  'product_view',
+  'add_to_cart',
+  'checkout_start',
+  'cart_open',
+  'favorite_add',
+  'review_open',
+  'share_product'
+];
+const FUNNEL_STAGES = ['view', 'cart', 'checkout', 'order'];
+const ANALYTICS_STAGE_BY_EVENT = {
+  product_view: 'view',
+  add_to_cart: 'cart',
+  checkout_start: 'checkout'
+};
+const ANALYTICS_TTL_SECONDS = 120 * 24 * 60 * 60;
+const ANALYTICS_MAX_EVENTS_PER_BATCH = 40;
+const ANALYTICS_MAX_VISITORS_PER_STAGE = 1500;
+const ANALYTICS_MAX_PRODUCTS = 200;
+const MAX_ANALYTICS_DAYS = 30;
+
 function normalizeStatus(status) {
   const next = STATUS_ALIASES[status] || status;
   return ORDER_STATUSES.includes(next) ? next : 'created';
@@ -944,6 +969,236 @@ function formatMoney(value) {
   return `${Math.round(Number(value) || 0).toLocaleString('ru-RU')} ₽`;
 }
 
+// --- АНАЛИТИКА ВОРОНКИ: ХРАНЕНИЕ И АГРЕГАЦИЯ ---
+
+// Дата в часовом поясе магазина (Барнаул, UTC+7): день начинается в 00:00.
+function barnaulDateKey(now = Date.now()) {
+  const shifted = new Date(now + 7 * 60 * 60 * 1000);
+  return [
+    shifted.getUTCFullYear(),
+    String(shifted.getUTCMonth() + 1).padStart(2, '0'),
+    String(shifted.getUTCDate()).padStart(2, '0')
+  ].join('-');
+}
+
+function analyticsDayKey(dateKey) {
+  return `stats:${dateKey}`;
+}
+
+function normalizeAnalyticsVisitor(value) {
+  const raw = String(value || '').trim();
+  if (/^tg:\d{1,20}$/.test(raw)) return raw;
+  if (/^anon:[a-f0-9-]{8,36}$/i.test(raw)) return raw.toLowerCase();
+  return '';
+}
+
+function normalizeAnalyticsDay(value, dateKey) {
+  const day = value && typeof value === 'object' ? value : {};
+  const events = day.events && typeof day.events === 'object' ? day.events : {};
+  const products = day.products && typeof day.products === 'object' ? day.products : {};
+  const users = day.users && typeof day.users === 'object' ? day.users : {};
+
+  const cleanUsers = {};
+  FUNNEL_STAGES.forEach(stage => {
+    const list = Array.isArray(users[stage]) ? users[stage].map(String) : [];
+    cleanUsers[stage] = list.slice(0, ANALYTICS_MAX_VISITORS_PER_STAGE);
+  });
+
+  return {
+    date: dateKey,
+    events,
+    products,
+    users: cleanUsers,
+    updatedAt: day.updatedAt || null
+  };
+}
+
+function trimAnalyticsProducts(day) {
+  const ids = Object.keys(day.products);
+  if (ids.length <= ANALYTICS_MAX_PRODUCTS) return;
+
+  const keep = ids
+    .sort((a, b) => (Number(day.products[b]?.view) || 0) - (Number(day.products[a]?.view) || 0))
+    .slice(0, ANALYTICS_MAX_PRODUCTS);
+
+  day.products = keep.reduce((acc, id) => {
+    acc[id] = day.products[id];
+    return acc;
+  }, {});
+}
+
+function addAnalyticsVisitor(day, stage, visitor) {
+  if (!stage || !visitor) return;
+  const list = day.users[stage];
+  if (!Array.isArray(list) || list.includes(visitor)) return;
+  if (list.length >= ANALYTICS_MAX_VISITORS_PER_STAGE) return;
+  list.push(visitor);
+}
+
+function bumpAnalyticsEvent(day, name) {
+  day.events[name] = (Number(day.events[name]) || 0) + 1;
+}
+
+function bumpAnalyticsProduct(day, productId, stage) {
+  if (!/^\d{1,12}$/.test(productId)) return;
+  const entry = day.products[productId] || { view: 0, cart: 0, order: 0 };
+  entry[stage] = (Number(entry[stage]) || 0) + 1;
+  day.products[productId] = entry;
+}
+
+async function saveAnalyticsDay(env, day) {
+  day.updatedAt = new Date().toISOString();
+  trimAnalyticsProducts(day);
+  await env.ORDERS_KV.put(
+    analyticsDayKey(day.date),
+    JSON.stringify(day),
+    { expirationTtl: ANALYTICS_TTL_SECONDS }
+  );
+}
+
+// Принять пачку событий из мини-приложения. Возвращает число учтённых.
+async function recordAnalytics(env, events, visitorId) {
+  if (!Array.isArray(events) || !events.length) return { ok: true, accepted: 0 };
+
+  const dateKey = barnaulDateKey();
+  const stored = await env.ORDERS_KV.get(analyticsDayKey(dateKey), 'json');
+  const day = normalizeAnalyticsDay(stored, dateKey);
+  const visitor = normalizeAnalyticsVisitor(visitorId);
+  let accepted = 0;
+
+  events.slice(0, ANALYTICS_MAX_EVENTS_PER_BATCH).forEach(raw => {
+    const name = String(raw?.name || '');
+    if (!ANALYTICS_EVENTS.includes(name)) return;
+
+    const productId = String(raw?.productId || '').trim();
+    bumpAnalyticsEvent(day, name);
+    addAnalyticsVisitor(day, ANALYTICS_STAGE_BY_EVENT[name], visitor);
+
+    if (name === 'product_view') bumpAnalyticsProduct(day, productId, 'view');
+    if (name === 'add_to_cart') bumpAnalyticsProduct(day, productId, 'cart');
+
+    accepted += 1;
+  });
+
+  if (accepted) await saveAnalyticsDay(env, day);
+  return { ok: true, accepted, date: dateKey };
+}
+
+// Заказ учитываем на сервере: клиент может закрыть страницу раньше, чем
+// отправит событие, а заказ в KV уже лежит.
+async function recordOrderAnalytics(env, order) {
+  const dateKey = barnaulDateKey();
+  const stored = await env.ORDERS_KV.get(analyticsDayKey(dateKey), 'json');
+  const day = normalizeAnalyticsDay(stored, dateKey);
+
+  bumpAnalyticsEvent(day, 'order_created');
+  addAnalyticsVisitor(day, 'order', order.user?.id ? `tg:${order.user.id}` : '');
+
+  (order.items || []).forEach(item => {
+    bumpAnalyticsProduct(day, String(item.id || ''), 'order');
+  });
+
+  await saveAnalyticsDay(env, day);
+}
+
+function analyticsConversion(funnel) {
+  const percent = (part, total) => {
+    if (!total) return 0;
+    return Math.max(0, Math.min(100, Math.round((part / total) * 100)));
+  };
+
+  return {
+    viewToCart: percent(funnel.cart, funnel.view),
+    cartToCheckout: percent(funnel.checkout, funnel.cart),
+    checkoutToOrder: percent(funnel.order, funnel.checkout),
+    viewToOrder: percent(funnel.order, funnel.view)
+  };
+}
+
+// Собрать воронку за N дней: уникальные посетители по этапам + счётчики.
+async function loadAnalyticsRange(env, days = 7, now = Date.now()) {
+  const total = Math.min(MAX_ANALYTICS_DAYS, Math.max(1, Math.round(Number(days) || 7)));
+  const dayKeys = [];
+
+  for (let index = total - 1; index >= 0; index -= 1) {
+    dayKeys.push(barnaulDateKey(now - index * 24 * 60 * 60 * 1000));
+  }
+
+  const stored = await Promise.all(dayKeys.map(async dateKey => {
+    const value = await env.ORDERS_KV.get(analyticsDayKey(dateKey), 'json');
+    return normalizeAnalyticsDay(value, dateKey);
+  }));
+
+  const visitors = {};
+  FUNNEL_STAGES.forEach(stage => { visitors[stage] = new Set(); });
+
+  const events = {};
+  const products = {};
+
+  const daily = stored.map(day => {
+    FUNNEL_STAGES.forEach(stage => {
+      (day.users[stage] || []).forEach(visitor => visitors[stage].add(visitor));
+    });
+
+    Object.entries(day.events || {}).forEach(([name, count]) => {
+      events[name] = (Number(events[name]) || 0) + (Number(count) || 0);
+    });
+
+    Object.entries(day.products || {}).forEach(([id, entry]) => {
+      const current = products[id] || { id, view: 0, cart: 0, order: 0 };
+      current.view += Number(entry?.view) || 0;
+      current.cart += Number(entry?.cart) || 0;
+      current.order += Number(entry?.order) || 0;
+      products[id] = current;
+    });
+
+    const dayFunnel = {};
+    FUNNEL_STAGES.forEach(stage => {
+      dayFunnel[stage] = (day.users[stage] || []).length;
+    });
+
+    return {
+      date: day.date,
+      funnel: dayFunnel,
+      conversion: analyticsConversion(dayFunnel),
+      events: day.events || {}
+    };
+  });
+
+  const funnel = {};
+  FUNNEL_STAGES.forEach(stage => { funnel[stage] = visitors[stage].size; });
+
+  const topProducts = Object.values(products)
+    .sort((a, b) => (b.view + b.cart * 3 + b.order * 5) - (a.view + a.cart * 3 + a.order * 5))
+    .slice(0, 12);
+
+  return {
+    period: {
+      days: total,
+      from: dayKeys[0],
+      to: dayKeys[dayKeys.length - 1]
+    },
+    funnel,
+    conversion: analyticsConversion(funnel),
+    events,
+    products: topProducts,
+    daily
+  };
+}
+
+function analyticsFunnelLines(stats) {
+  const funnel = stats.funnel || {};
+  const conversion = stats.conversion || analyticsConversion(funnel);
+
+  return [
+    `👀 Смотрели товары: ${funnel.view || 0}`,
+    `🛒 Добавили в корзину: ${funnel.cart || 0} (${conversion.viewToCart}%)`,
+    `📝 Начали оформление: ${funnel.checkout || 0} (${conversion.cartToCheckout}%)`,
+    `✅ Оформили заказ: ${funnel.order || 0} (${conversion.checkoutToOrder}%)`,
+    `🎯 Из просмотра в заказ: ${conversion.viewToOrder}%`
+  ];
+}
+
 async function sendDailyReport(env) {
   if (!env.BOT_TOKEN || !env.MANAGER_CHAT_ID) return;
 
@@ -955,6 +1210,9 @@ async function sendDailyReport(env) {
     return time >= start && time < end;
   });
 
+  // Воронку берём за тот же день, что и заказы.
+  const stats = await loadAnalyticsRange(env, 1, start + 12 * 60 * 60 * 1000);
+
   const day = new Date(start + 7 * 60 * 60 * 1000);
   const date = [
     String(day.getUTCDate()).padStart(2, '0'),
@@ -963,7 +1221,13 @@ async function sendDailyReport(env) {
   ].join('.');
 
   if (!today.length) {
-    await sendTelegram(env, managerToken(env), env.MANAGER_CHAT_ID, `📊 ${date}\nЗаказов сегодня не было.`);
+    const lines = [`📊 ${date}`, 'Заказов сегодня не было.'];
+
+    if ((stats.funnel?.view || 0) > 0) {
+      lines.push('', 'Воронка за день:', ...analyticsFunnelLines(stats));
+    }
+
+    await sendTelegram(env, managerToken(env), env.MANAGER_CHAT_ID, lines.join('\n'));
     return;
   }
 
@@ -990,6 +1254,8 @@ async function sendDailyReport(env) {
 
   if (top) lines.push(`Топ товар: ${top[0]} × ${top[1]}`);
   if (awaiting) lines.push(`Ждут подтверждения: ${awaiting}`);
+
+  lines.push('', 'Воронка за день:', ...analyticsFunnelLines(stats));
 
   await sendTelegram(env, managerToken(env), env.MANAGER_CHAT_ID, lines.join('\n'));
 }
@@ -1326,6 +1592,19 @@ async function handleTelegramUpdate(env, update) {
   } else if (command === 'orders') {
     reply = 'Ваши заказы и статусы доставки — в мини-приложении. Откройте кнопкой ниже.';
     keyboard = ordersKeyboard;
+  } else if (command === 'stats' && isManager(sender, env)) {
+    const today = await loadAnalyticsRange(env, 1);
+    const week = await loadAnalyticsRange(env, 7);
+
+    reply = [
+      '📊 Воронка магазина',
+      '',
+      'Сегодня:',
+      ...analyticsFunnelLines(today),
+      '',
+      'За 7 дней:',
+      ...analyticsFunnelLines(week)
+    ].join('\n');
   } else {
     const helpLines = [
       'Помогу с заказом:',
@@ -1338,7 +1617,7 @@ async function handleTelegramUpdate(env, update) {
     if (isManager(sender, env)) {
       helpLines.push(
         '',
-        'Менеджеру: чтобы добавить отзыв, перешлите боту сообщение клиента — бот покажет автора и предложит выбрать товар.'
+        'Менеджеру: /stats — воронка за сегодня и 7 дней. Чтобы добавить отзыв, перешлите боту сообщение клиента — бот покажет автора и предложит выбрать товар.'
       );
     }
 
@@ -1367,6 +1646,32 @@ export default {
       if (update) await handleTelegramUpdate(env, update);
       return json({ ok: true });
     }
+
+    // События воронки из мини-приложения. initData не обязателен: сайт
+    // открывается и вне Telegram, тогда посетитель считается анонимным.
+    if (url.pathname === '/track' && request.method === 'POST') {
+      const origin = request.headers.get('Origin') || '';
+      const allowedOrigin = !origin
+        || origin === 'https://vegnette.github.io'
+        || origin === 'https://pf-store-orders.vegnette.workers.dev'
+        || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
+
+      if (!allowedOrigin) return json({ error: 'forbidden' }, 403);
+
+      const body = await request.json().catch(() => null);
+      if (!body || !Array.isArray(body.events)) return json({ error: 'invalid_events' }, 400);
+
+      const initData = String(body.initData || '');
+      const user = initData ? await verifyAnyBot(initData, env) : null;
+      const visitorId = user?.id ? `tg:${user.id}` : `anon:${String(body.visitorId || '')}`;
+
+      try {
+        return json(await recordAnalytics(env, body.events, visitorId));
+      } catch (error) {
+        return json({ ok: false }, 200);
+      }
+    }
+
 
     // Публичные ручные правки: наличие, цена и описание товаров.
     if ((url.pathname === '/stock' || url.pathname === '/overrides') && request.method === 'GET') {
@@ -1398,6 +1703,17 @@ export default {
 
       const reviews = await listProductReviews(env, productId);
       return json({ reviews: reviews.map(publicReview), count: reviews.length });
+    }
+
+    // Аналитика воронки — только менеджеру.
+    if (url.pathname === '/stats' && request.method === 'GET') {
+      const initData = url.searchParams.get('initData') || '';
+      const user = await verifyAnyBot(initData, env);
+      if (!user) return json({ error: 'invalid_init_data' }, 401);
+      if (!isManager(user, env)) return json({ error: 'manager_only' }, 403);
+
+      const days = Math.min(MAX_ANALYTICS_DAYS, Math.max(1, Math.round(Number(url.searchParams.get('days')) || 7)));
+      return json(await loadAnalyticsRange(env, days));
     }
 
     // Фото товара из KV: /media/<uuid>. Отдаём с длинным кешем.
@@ -1841,7 +2157,12 @@ export default {
     await putOrder(env, order);
 
     if (isNew && !manager && !isTestOrder(order)) {
-      await notifyManager(env, order);
+      // Заказ уже сохранён: сбой уведомления или аналитики не должен
+      // превращать успешное оформление в ошибку.
+      await Promise.allSettled([
+        notifyManager(env, order),
+        recordOrderAnalytics(env, order)
+      ]);
     }
 
     return json({ order });

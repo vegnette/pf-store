@@ -553,6 +553,10 @@
       <div class="edit-kicker">PF STORE · МЕНЕДЖЕР</div>
       <h1 class="edit-title">Редактировать каталог</h1>
       <p class="edit-sub">Добавляйте новые товары и правьте название, цену, наличие и описание. Изменения сохраняются в Cloudflare и сразу видны покупателям.</p>
+      <button type="button" class="edit-analytics-btn" id="openAnalyticsBtn">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="20" x2="18" y2="10"></line><line x1="12" y1="20" x2="12" y2="4"></line><line x1="6" y1="20" x2="6" y2="14"></line></svg>
+        Аналитика воронки
+      </button>
     </section>
     <div class="edit-layout">
       <div class="edit-list" id="editList"></div>
@@ -823,6 +827,21 @@
         <button class="modal-close" id="closeCustomer" aria-label="Закрыть карточку клиента">✕</button>
       </div>
       <div class="customer-body" id="customerBody"></div>
+    </div>
+  </div>
+
+  <div class="modal" id="analyticsModal" role="dialog" aria-modal="true" aria-labelledby="analyticsTitle">
+    <div class="modal-content analytics-modal">
+      <div class="modal-header analytics-header">
+        <div>
+          <h2 id="analyticsTitle">АНАЛИТИКА</h2>
+          <div class="analytics-subtitle">Воронка магазина · только для менеджера</div>
+        </div>
+        <button class="modal-close" id="closeAnalytics" aria-label="Закрыть аналитику">✕</button>
+      </div>
+      <div class="analytics-body" id="analyticsBody">
+        <div class="analytics-loading">Считаем воронку…</div>
+      </div>
     </div>
   </div>
 
