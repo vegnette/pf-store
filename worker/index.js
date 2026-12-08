@@ -1658,7 +1658,11 @@ export default {
 
       if (!allowedOrigin) return json({ error: 'forbidden' }, 403);
 
-      const body = await request.json().catch(() => null);
+      // sendBeacon на закрытии страницы шлёт text/plain без preflight,
+      // поэтому читаем тело как текст и парсим сами.
+      const raw = await request.text().catch(() => '');
+      let body = null;
+      try { body = raw ? JSON.parse(raw) : null; } catch (error) { body = null; }
       if (!body || !Array.isArray(body.events)) return json({ error: 'invalid_events' }, 400);
 
       const initData = String(body.initData || '');

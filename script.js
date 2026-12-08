@@ -184,7 +184,9 @@ function flushAnalytics() {
   try {
     // На закрытии страницы обычный fetch может не успеть — используем beacon.
     if (document.visibilityState === 'hidden' && navigator.sendBeacon) {
-      const blob = new Blob([payload], { type: 'application/json' });
+      // text/plain — простой CORS-запрос без preflight, его успевают отправить
+      // при закрытии вкладки. Worker парсит тело как JSON.
+      const blob = new Blob([payload], { type: 'text/plain;charset=UTF-8' });
       if (navigator.sendBeacon(ANALYTICS_TRACK_URL, blob)) return;
     }
 
