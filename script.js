@@ -43,7 +43,10 @@ const GIFT_LABELS = {
 const NO_PHOTO = './images/no-photo.svg';
 const SORT_MODES = ['popular', 'price-asc', 'price-desc', 'discount', 'new'];
 const MAX_PRODUCT_PHOTOS = 6;
-const MAX_VIDEO_UPLOAD_BYTES = 20 * 1024 * 1024;
+const MAX_VIDEO_UPLOAD_BYTES = 120 * 1024 * 1024;
+// Большое видео грузим кусками: 6 МБ — компромисс между числом запросов
+// и тем, чтобы каждый кусок точно влезал в лимит KV.
+const VIDEO_CHUNK_SIZE = 6 * 1024 * 1024;
 
 // Напоминание о незавершённом заказе
 const CART_SNAPSHOT_KEY = 'pf_cart_snapshot';
@@ -2979,6 +2982,7 @@ function normalizeCustomProduct(item) {
   product.stock = Number(item.stock) || 0;
   product.images = Array.isArray(item.images) ? item.images.filter(Boolean) : [];
   product.video = typeof item.video === 'string' ? item.video : '';
+  product.videoPoster = typeof item.videoPoster === 'string' ? item.videoPoster : '';
   product.badges = Array.isArray(item.badges) ? item.badges : [];
   product.custom = true;
   return product;
@@ -3769,7 +3773,7 @@ function openProduct(id) {
   const images = getProductImages(product);
   const hasVideo = Boolean(product.video);
   const slides = [
-    ...(hasVideo ? [{ type: 'video', src: product.video, poster: images[0] || '' }] : []),
+    ...(hasVideo ? [{ type: 'video', src: product.video, poster: product.videoPoster || images[0] || '' }] : []),
     ...images.map(src => ({ type: 'image', src }))
   ];
   const videoIndex = hasVideo ? 0 : -1;
@@ -4082,9 +4086,11 @@ let editPreviewTimer = null;
 // Фото нового товара до отправки: сжатые data URL (JPEG).
 let pendingProductPhotos = [];
 
-// Видео нового товара: data URL для отправки и object URL для превью.
-let pendingProductVideo = '';
+// Видео нового товара: файл грузится кусками уже при сохранении.
+let pendingProductVideoFile = null;
 let pendingProductVideoPreview = '';
+let pendingProductVideoPoster = '';
+let pendingProductVideoMediaId = '';
 
 function fileToDataUrl(file) {
   return new Promise((resolve, reject) => {
@@ -4095,23 +4101,133 @@ function fileToDataUrl(file) {
   });
 }
 
-function renderPendingVideo() {
+function formatVideoSize(bytes) {
+  const mb = Number(bytes) / (1024 * 1024);
+  if (!Number.isFinite(mb) || mb <= 0) return '0 МБ';
+  return `${mb >= 10 ? Math.round(mb) : mb.toFixed(1).replace('.', ',')} МБ`;
+}
+
+function renderPendingVideo(progress = null) {
   const container = document.querySelector('[data-create-video]');
   if (!container) return;
 
-  container.innerHTML = pendingProductVideoPreview ? `
+  if (!pendingProductVideoFile) {
+    container.innerHTML = '';
+    return;
+  }
+
+  const uploading = Number.isFinite(progress);
+  const percent = uploading ? Math.max(2, Math.min(100, Math.round(progress))) : 0;
+
+  container.innerHTML = `
     <div class="edit-video">
-      <video src="${pendingProductVideoPreview}" controls playsinline preload="metadata"></video>
+      <video src="${pendingProductVideoPreview}" controls playsinline preload="metadata"
+             ${pendingProductVideoPoster ? `poster="${pendingProductVideoPoster}"` : ''}></video>
       <button type="button" data-create-video-remove aria-label="Удалить видео">✕</button>
+      <span class="edit-video-size">${formatVideoSize(pendingProductVideoFile.size)}${uploading ? ` · ${percent}%` : ''}</span>
+      ${uploading ? `<span class="edit-video-progress"><i style="width:${percent}%"></i></span>` : ''}
     </div>
-  ` : '';
+  `;
 }
 
 function resetPendingVideo() {
-  pendingProductVideo = '';
+  pendingProductVideoFile = null;
+  pendingProductVideoMediaId = '';
+  pendingProductVideoPoster = '';
   if (pendingProductVideoPreview) URL.revokeObjectURL(pendingProductVideoPreview);
   pendingProductVideoPreview = '';
   renderPendingVideo();
+}
+
+// Первый кадр ролика — как обложка в сторис: карточка показывает картинку,
+// пока видео ещё не загрузилось.
+function extractVideoPoster(file) {
+  return new Promise(resolve => {
+    const url = URL.createObjectURL(file);
+    const video = document.createElement('video');
+    let finished = false;
+    const timer = setTimeout(() => finish(''), 5000);
+
+    function finish(value) {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      video.removeAttribute('src');
+      URL.revokeObjectURL(url);
+      resolve(value);
+    }
+
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = 'metadata';
+    video.onerror = () => finish('');
+    video.onloadeddata = () => {
+      try {
+        video.currentTime = Math.min(0.3, Math.max(0.01, (video.duration || 1) / 3));
+      } catch (error) {
+        finish('');
+      }
+    };
+    video.onseeked = () => {
+      try {
+        const sourceWidth = video.videoWidth || 720;
+        const width = Math.min(720, sourceWidth);
+        const height = Math.round(width * (video.videoHeight || sourceWidth) / sourceWidth);
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        canvas.getContext('2d').drawImage(video, 0, 0, width, height);
+        finish(canvas.toDataURL('image/jpeg', 0.72));
+      } catch (error) {
+        finish('');
+      }
+    };
+    video.src = url;
+  });
+}
+
+async function uploadVideoInChunks(file, onProgress) {
+  const initData = ensureTelegramApp()?.initData || '';
+  if (!ORDERS_ENDPOINT || !initData) throw new Error('Откройте сайт через Telegram');
+
+  const chunks = Math.max(1, Math.ceil(file.size / VIDEO_CHUNK_SIZE));
+  if (chunks > 40) throw new Error('Видео слишком большое');
+
+  const mediaId = crypto.randomUUID();
+
+  for (let index = 0; index < chunks; index += 1) {
+    const start = index * VIDEO_CHUNK_SIZE;
+    const blob = file.slice(start, Math.min(file.size, start + VIDEO_CHUNK_SIZE));
+    const params = new URLSearchParams({
+      initData,
+      id: mediaId,
+      index: String(index),
+      total: String(chunks),
+      size: String(file.size),
+      type: file.type || 'video/mp4'
+    });
+
+    const response = await fetch(`${ORDERS_ENDPOINT}/media-upload?${params}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: blob
+    });
+
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      const messages = {
+        video_too_large: 'Видео больше 120 МБ — обрежьте ролик',
+        invalid_video: 'Видео не подходит — нужно MP4, MOV или WebM',
+        invalid_init_data: 'Откройте сайт через Telegram',
+        manager_only: 'Нет прав менеджера'
+      };
+      throw new Error(messages[data.error] || 'Не удалось загрузить видео');
+    }
+
+    onProgress?.(Math.round(((index + 1) / chunks) * 100));
+  }
+
+  return mediaId;
 }
 
 async function handleCreateVideo(input) {
@@ -4125,23 +4241,23 @@ async function handleCreateVideo(input) {
   }
 
   if (file.size > MAX_VIDEO_UPLOAD_BYTES) {
-    showToast('Видео больше 20 МБ — запишите ролик покороче', 'error');
+    showToast('Видео больше 120 МБ — обрежьте ролик', 'error');
     input.value = '';
     return;
   }
 
-  try {
-    pendingProductVideo = await fileToDataUrl(file);
-  } catch (error) {
-    showToast('Не удалось прочитать видео', 'error');
-    input.value = '';
-    return;
-  }
-
-  if (pendingProductVideoPreview) URL.revokeObjectURL(pendingProductVideoPreview);
+  resetPendingVideo();
+  pendingProductVideoFile = file;
   pendingProductVideoPreview = URL.createObjectURL(file);
   renderPendingVideo();
   input.value = '';
+
+  // Постер не блокирует выбор видео: если кадр не получился, покажем фото товара.
+  extractVideoPoster(file).then(poster => {
+    if (pendingProductVideoFile !== file || !poster) return;
+    pendingProductVideoPoster = poster;
+    renderPendingVideo();
+  }).catch(() => {});
 }
 
 function renderPendingPhotos() {
@@ -4270,6 +4386,18 @@ async function createProductFromForm(button) {
   if (statusEl) statusEl.textContent = 'Загружаем фото…';
 
   try {
+    // Большое видео грузим до создания товара: кусками, с прогрессом.
+    // Если видео уже загружено (повторная попытка), не тратим трафик снова.
+    if (pendingProductVideoFile && !pendingProductVideoMediaId) {
+      if (statusEl) statusEl.textContent = 'Загружаем видео…';
+      pendingProductVideoMediaId = await uploadVideoInChunks(pendingProductVideoFile, percent => {
+        button.textContent = `ВИДЕО ${percent}%`;
+        if (statusEl) statusEl.textContent = `Загружаем видео… ${percent}%`;
+        renderPendingVideo(percent);
+      });
+      renderPendingVideo(100);
+    }
+
     const response = await fetch(ORDERS_ENDPOINT, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -4284,7 +4412,8 @@ async function createProductFromForm(button) {
         gift,
         desc,
         images: pendingProductPhotos,
-        video: pendingProductVideo
+        videoMediaId: pendingProductVideoMediaId,
+        videoPoster: pendingProductVideoPoster
       })
     });
     const data = await response.json().catch(() => ({}));
@@ -4299,7 +4428,7 @@ async function createProductFromForm(button) {
         invalid_image: 'Фото не подходит — выберите JPG, PNG или WebP',
         image_too_large: 'Фото слишком большое — попробуйте другое',
         invalid_video: 'Видео не подходит — выберите MP4, MOV или WebM',
-        video_too_large: 'Видео больше 20 МБ — запишите ролик покороче'
+        video_too_large: 'Видео больше 120 МБ — обрежьте ролик'
       };
       showToast(messages[data.error] || 'Не удалось добавить товар', 'error');
       return;
@@ -4321,7 +4450,8 @@ async function createProductFromForm(button) {
     triggerHaptic('success');
     showToast('Товар добавлен в каталог', 'success');
   } catch (error) {
-    showToast('Нет связи с сервером', 'error');
+    const message = /[А-Яа-я]/.test(String(error?.message || '')) ? error.message : 'Нет связи с сервером';
+    showToast(message, 'error');
   } finally {
     button.disabled = false;
     button.textContent = 'ДОБАВИТЬ ТОВАР';
@@ -4477,7 +4607,7 @@ function renderEditList() {
         </label>
         <div class="edit-video-preview" data-create-video></div>
       </div>
-      <p class="edit-video-hint">Короткий ролик до 20 МБ — покупатель увидит товар в движении.</p>
+      <p class="edit-video-hint">Ролик до 120 МБ — покупатель увидит товар в движении. Видео загружается при сохранении, с прогрессом.</p>
 
       <label class="edit-field edit-field--title">
         <span>НАЗВАНИЕ</span>

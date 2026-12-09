@@ -67,8 +67,13 @@ const PENDING_REVIEW_TTL_SECONDS = 60 * 60;
 const MAX_REVIEW_TEXT = 2000;
 const MAX_PRODUCT_IMAGES = 6;
 const MAX_MEDIA_BYTES = 2.5 * 1024 * 1024;
-// KV хранит значение до 25 МБ, поэтому видео ограничиваем 20 МБ.
+// KV хранит значение до 25 МБ, поэтому видео режем на части и отдаём
+// range-стримингом. Один кусок — не больше 8 МБ.
 const MAX_VIDEO_BYTES = 20 * 1024 * 1024;
+const MAX_CHUNKED_VIDEO_BYTES = 120 * 1024 * 1024;
+const MAX_VIDEO_CHUNK_BYTES = 8 * 1024 * 1024;
+const MAX_VIDEO_CHUNKS = 40;
+const MAX_VIDEO_POSTER_BYTES = 300 * 1024;
 
 // Защита от спама: один новый заказ на покупателя за 90 секунд.
 const NEW_ORDER_COOLDOWN_MS = 90 * 1000;
@@ -467,6 +472,26 @@ function mediaKey(mediaId) {
   return `media:${mediaId}`;
 }
 
+function mediaChunkKey(mediaId, index) {
+  return `media:${mediaId}:${index}`;
+}
+
+// Удаляем и обычное медиа, и все куски большого видео.
+async function deleteMedia(env, mediaId) {
+  if (!mediaId) return;
+
+  const stored = await env.ORDERS_KV.getWithMetadata(mediaKey(mediaId));
+  const chunks = Number(stored?.metadata?.chunks) || 0;
+
+  if (chunks > 0) {
+    await Promise.all(Array.from({ length: chunks }, (_, index) => (
+      env.ORDERS_KV.delete(mediaChunkKey(mediaId, index))
+    )));
+  }
+
+  await env.ORDERS_KV.delete(mediaKey(mediaId));
+}
+
 // Полный список товаров, созданных из мини-приложения. Наличие берём из
 // stock:<id>, чтобы правки в панели применялись и к ним.
 async function getCustomProducts(env) {
@@ -706,11 +731,149 @@ function mediaIdFromUrl(value) {
   }
 }
 
+function parseByteRange(header, total) {
+  const match = /^bytes=(\d*)-(\d*)$/.exec(String(header || '').trim());
+  if (!match) return null;
+
+  let start = match[1] === '' ? null : Number(match[1]);
+  let end = match[2] === '' ? null : Number(match[2]);
+
+  if (start === null && end !== null) {
+    start = Math.max(0, total - end);
+    end = total - 1;
+  }
+  if (start !== null && end === null) end = total - 1;
+  if (start === null) start = 0;
+
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= total) return null;
+  return { start, end: Math.min(end, total - 1) };
+}
+
+// Куски большого видео кешируем на edge: первый зритель читает KV,
+// остальные получают кусок из кеша почти мгновенно.
+async function loadMediaChunk(env, ctx, mediaId, index) {
+  const cache = typeof caches !== 'undefined' ? caches.default : null;
+  const cacheKey = new Request(`https://media-cache.pf-store.internal/${mediaId}/${index}`, { method: 'GET' });
+
+  if (cache) {
+    try {
+      const hit = await cache.match(cacheKey);
+      if (hit) return new Uint8Array(await hit.arrayBuffer());
+    } catch (error) {
+      // кеш недоступен — читаем KV
+    }
+  }
+
+  const value = await env.ORDERS_KV.get(mediaChunkKey(mediaId, index), 'arrayBuffer');
+  if (!value) return null;
+  const bytes = new Uint8Array(value);
+
+  if (cache && typeof ctx?.waitUntil === 'function') {
+    ctx.waitUntil(cache.put(cacheKey, new Response(bytes, {
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'Cache-Control': 'public, max-age=31536000, immutable'
+      }
+    })).catch(() => {}));
+  }
+
+  return bytes;
+}
+
+// Видео, собранное из кусков, отдаём потоком: не держим весь файл
+// в памяти и начинаем воспроизведение с первых байтов.
+function serveChunkedMedia(request, env, ctx, mediaId, metadata) {
+  const total = Math.round(Number(metadata.size));
+  const chunkSize = Math.round(Number(metadata.chunkSize));
+
+  if (!Number.isFinite(total) || total <= 0 || !Number.isFinite(chunkSize) || chunkSize <= 0) {
+    return new Response('Not found', { status: 404, headers: CORS });
+  }
+
+  const baseHeaders = {
+    ...CORS,
+    'Content-Type': metadata.contentType || 'video/mp4',
+    'Cache-Control': 'public, max-age=31536000, immutable',
+    'X-Content-Type-Options': 'nosniff',
+    'Accept-Ranges': 'bytes'
+  };
+
+  let start = 0;
+  let end = total - 1;
+  let status = 200;
+
+  const rangeHeader = request.headers.get('range') || '';
+  if (rangeHeader) {
+    const range = parseByteRange(rangeHeader, total);
+    if (!range) {
+      return new Response(null, {
+        status: 416,
+        headers: { ...baseHeaders, 'Content-Range': `bytes */${total}` }
+      });
+    }
+
+    start = range.start;
+    end = range.end;
+    status = 206;
+  }
+
+  const headers = { ...baseHeaders, 'Content-Length': String(end - start + 1) };
+  if (status === 206) headers['Content-Range'] = `bytes ${start}-${end}/${total}`;
+
+  const firstChunk = Math.floor(start / chunkSize);
+  let chunkIndex = firstChunk;
+  let offsetInChunk = start - firstChunk * chunkSize;
+  let remaining = end - start + 1;
+
+  const stream = new ReadableStream({
+    async pull(controller) {
+      if (remaining <= 0) {
+        controller.close();
+        return;
+      }
+
+      let bytes;
+      try {
+        bytes = await loadMediaChunk(env, ctx, mediaId, chunkIndex);
+      } catch (error) {
+        controller.error(error);
+        return;
+      }
+
+      if (!bytes || offsetInChunk >= bytes.byteLength) {
+        controller.error(new Error('media_chunk_missing'));
+        return;
+      }
+
+      const take = Math.min(remaining, bytes.byteLength - offsetInChunk);
+      controller.enqueue(bytes.slice(offsetInChunk, offsetInChunk + take));
+      remaining -= take;
+      offsetInChunk = 0;
+      chunkIndex += 1;
+    }
+  });
+
+  return new Response(stream, { status, headers });
+}
+
 // Фото и видео товара: отдаём из KV с годовалым кешем.
 // Для видео поддерживаем Range, иначе Safari на iPhone не начнёт воспроизведение.
 async function serveMedia(request, env, ctx, mediaId) {
   if (!/^[0-9a-f-]{36}$/i.test(mediaId)) {
     return new Response('Not found', { status: 404, headers: CORS });
+  }
+
+  const stored = await env.ORDERS_KV.getWithMetadata(mediaKey(mediaId), 'arrayBuffer');
+  if (!stored?.value && !stored?.metadata) {
+    return new Response('Not found', { status: 404, headers: CORS });
+  }
+
+  // Новое большое видео: части + range-стриминг.
+  if (Number(stored?.metadata?.chunks) > 0) {
+    if (!stored.metadata.complete) {
+      return new Response('Not found', { status: 404, headers: CORS });
+    }
+    return serveChunkedMedia(request, env, ctx, mediaId, stored.metadata);
   }
 
   const rangeHeader = request.headers.get('range') || '';
@@ -727,7 +890,6 @@ async function serveMedia(request, env, ctx, mediaId) {
     }
   }
 
-  const stored = await env.ORDERS_KV.getWithMetadata(mediaKey(mediaId), 'arrayBuffer');
   const bytes = stored?.value;
   if (!bytes) {
     return new Response('Not found', { status: 404, headers: CORS });
@@ -1677,9 +1839,74 @@ export default {
     }
 
 
+    // Загрузка большого видео кусками: по одному куску до 8 МБ.
+    // Так обходим лимит KV в 25 МБ на значение и не шлём base64 (+33%).
+    if (url.pathname === '/media-upload' && request.method === 'POST') {
+      const initData = url.searchParams.get('initData') || '';
+      const user = await verifyAnyBot(initData, env);
+      if (!user) return json({ error: 'invalid_init_data' }, 401);
+      if (!isManager(user, env)) return json({ error: 'manager_only' }, 403);
+
+      const mediaId = String(url.searchParams.get('id') || '');
+      const index = Math.round(Number(url.searchParams.get('index')));
+      const total = Math.round(Number(url.searchParams.get('total')));
+      const size = Math.round(Number(url.searchParams.get('size')));
+
+      if (!/^[0-9a-f-]{36}$/i.test(mediaId)) return json({ error: 'invalid_media' }, 400);
+      if (!Number.isFinite(total) || total < 1 || total > MAX_VIDEO_CHUNKS) {
+        return json({ error: 'invalid_chunks' }, 400);
+      }
+      if (!Number.isFinite(index) || index < 0 || index >= total) {
+        return json({ error: 'invalid_chunk' }, 400);
+      }
+      if (!Number.isFinite(size) || size <= 0 || size > MAX_CHUNKED_VIDEO_BYTES) {
+        return json({ error: 'video_too_large' }, 413);
+      }
+
+      const chunk = await request.arrayBuffer().catch(() => null);
+      if (!chunk || !chunk.byteLength) return json({ error: 'empty_chunk' }, 400);
+      if (chunk.byteLength > MAX_VIDEO_CHUNK_BYTES) return json({ error: 'chunk_too_large' }, 413);
+
+      const stored = await env.ORDERS_KV.getWithMetadata(mediaKey(mediaId));
+      let metadata = stored?.metadata || null;
+
+      if (index === 0) {
+        const contentType = detectVideoMime(new Uint8Array(chunk, 0, Math.min(16, chunk.byteLength)));
+        if (!contentType) return json({ error: 'invalid_video' }, 400);
+        if (Math.ceil(size / chunk.byteLength) !== total) {
+          return json({ error: 'invalid_chunks' }, 400);
+        }
+
+        metadata = {
+          contentType,
+          size,
+          chunkSize: chunk.byteLength,
+          chunks: total,
+          complete: false
+        };
+        await env.ORDERS_KV.put(mediaKey(mediaId), '', { metadata });
+      } else if (!metadata?.chunks) {
+        return json({ error: 'start_with_first_chunk' }, 400);
+      }
+
+      await env.ORDERS_KV.put(mediaChunkKey(mediaId, index), chunk);
+
+      let complete = false;
+      if (index === total - 1) {
+        const uploaded = await env.ORDERS_KV.list({ prefix: `${mediaKey(mediaId)}:` });
+        if (uploaded.keys.length === total) {
+          complete = true;
+          await env.ORDERS_KV.put(mediaKey(mediaId), '', {
+            metadata: { ...metadata, complete: true }
+          });
+        }
+      }
+
+      return json({ ok: true, index, complete, chunks: total });
+    }
+
     // Публичные ручные правки: наличие, цена и описание товаров.
-    if ((url.pathname === '/stock' || url.pathname === '/overrides') && request.method === 'GET') {
-      const stock = await getStockOverrides(env);
+    if ((url.pathname === '/stock' || url.pathname === '/overrides') && request.method === 'GET') {      const stock = await getStockOverrides(env);
       if (url.pathname === '/stock') return json({ stock });
       return json({ stock, products: await getProductOverrides(env), hidden: await getHiddenProducts(env) });
     }
@@ -1878,6 +2105,22 @@ export default {
         return json({ error: 'image_too_large' }, 400);
       }
 
+      // Видео, уже загруженное кусками через /media-upload. Проверяем, что
+      // запись целая и это действительно видео, а не подставной ID.
+      let uploadedVideo = '';
+      if (typeof body.videoMediaId === 'string' && body.videoMediaId.trim()) {
+        const mediaId = body.videoMediaId.trim();
+        if (!/^[0-9a-f-]{36}$/i.test(mediaId)) return json({ error: 'invalid_video' }, 400);
+
+        const meta = (await env.ORDERS_KV.getWithMetadata(mediaKey(mediaId)))?.metadata;
+        if (!meta?.chunks || !meta.complete || !String(meta.contentType || '').startsWith('video/')) {
+          return json({ error: 'invalid_video' }, 400);
+        }
+
+        uploadedVideo = `${origin}/media/${mediaId}`;
+      }
+
+      // Короткое видео старым способом (data URL) — на случай кеша клиента.
       let preparedVideo = null;
       if (typeof body.video === 'string' && body.video.trim()) {
         let bytes;
@@ -1893,6 +2136,21 @@ export default {
         preparedVideo = { bytes, contentType };
       }
 
+      // Постер — первый кадр видео с телефона. Необязателен, но с ним
+      // карточка показывает картинку сразу, пока грузится сам ролик.
+      let preparedPoster = null;
+      if (typeof body.videoPoster === 'string' && body.videoPoster.trim()) {
+        try {
+          const bytes = base64ToBytes(body.videoPoster);
+          const contentType = detectImageMime(bytes);
+          if (contentType && bytes.length <= MAX_VIDEO_POSTER_BYTES) {
+            preparedPoster = { bytes, contentType };
+          }
+        } catch (error) {
+          // битый постер просто игнорируем
+        }
+      }
+
       const images = [];
       for (const item of preparedImages) {
         const mediaId = crypto.randomUUID();
@@ -1901,11 +2159,20 @@ export default {
       }
 
       // Видео необязательно: короткий ролик с телефона.
-      let video = '';
-      if (preparedVideo) {
+      let video = uploadedVideo;
+      if (!video && preparedVideo) {
         const mediaId = crypto.randomUUID();
         await env.ORDERS_KV.put(mediaKey(mediaId), preparedVideo.bytes, { metadata: { contentType: preparedVideo.contentType } });
         video = `${origin}/media/${mediaId}`;
+      }
+
+      let videoPoster = '';
+      if (preparedPoster) {
+        const mediaId = crypto.randomUUID();
+        await env.ORDERS_KV.put(mediaKey(mediaId), preparedPoster.bytes, {
+          metadata: { contentType: preparedPoster.contentType }
+        });
+        videoPoster = `${origin}/media/${mediaId}`;
       }
 
       const id = await nextCustomId(env);
@@ -1920,6 +2187,7 @@ export default {
         desc,
         images,
         video,
+        videoPoster,
         badges: ['new'],
         gift,
         gift_short: giftText,
@@ -1969,11 +2237,14 @@ export default {
       const images = Array.isArray(custom.images) ? custom.images : [];
       await Promise.all(images.map(async image => {
         const mediaId = mediaIdFromUrl(image);
-        if (mediaId) await env.ORDERS_KV.delete(mediaKey(mediaId));
+        if (mediaId) await deleteMedia(env, mediaId);
       }));
 
       const videoMediaId = mediaIdFromUrl(custom.video || '');
-      if (videoMediaId) await env.ORDERS_KV.delete(mediaKey(videoMediaId));
+      if (videoMediaId) await deleteMedia(env, videoMediaId);
+
+      const posterMediaId = mediaIdFromUrl(custom.videoPoster || '');
+      if (posterMediaId) await deleteMedia(env, posterMediaId);
 
       await env.ORDERS_KV.delete(customKey(productId));
       await env.ORDERS_KV.delete(stockKey(productId));
