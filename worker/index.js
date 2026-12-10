@@ -492,6 +492,86 @@ async function deleteMedia(env, mediaId) {
   await env.ORDERS_KV.delete(mediaKey(mediaId));
 }
 
+function mediaIdsFromList(list) {
+  return (Array.isArray(list) ? list : [])
+    .map(item => mediaIdFromUrl(item))
+    .filter(Boolean);
+}
+
+// Удаляем только те файлы, которые исчезли из товара. Общие с новым
+// списком (например, оставшиеся фото) не трогаем.
+async function deleteReplacedMedia(env, previous, next) {
+  const keep = new Set(mediaIdsFromList(next));
+  const remove = mediaIdsFromList(previous).filter(id => !keep.has(id));
+  await Promise.all(remove.map(id => deleteMedia(env, id)));
+}
+
+// Фото при редактировании: новые приходят data URL, старые — готовыми
+// ссылками. Новые сохраняем в KV и получаем обычный /media/<uuid>.
+async function prepareEditImages(env, rawImages, origin) {
+  const items = Array.isArray(rawImages) ? rawImages.slice(0, MAX_PRODUCT_IMAGES) : [];
+  if (!items.length) return { error: 'images_required' };
+
+  const images = [];
+
+  for (const raw of items) {
+    const value = String(raw || '').trim();
+    if (!value) continue;
+
+    if (/^data:image\//i.test(value)) {
+      let bytes;
+      try {
+        bytes = base64ToBytes(value);
+      } catch (error) {
+        return { error: 'invalid_image' };
+      }
+
+      const contentType = detectImageMime(bytes);
+      if (!contentType) return { error: 'invalid_image' };
+      if (bytes.length > MAX_MEDIA_BYTES) return { error: 'image_too_large' };
+
+      const mediaId = crypto.randomUUID();
+      await env.ORDERS_KV.put(mediaKey(mediaId), bytes, { metadata: { contentType } });
+      images.push(`${origin}/media/${mediaId}`);
+    } else if (value.length <= 600 && /^(https?:\/\/|\/|\.\/)/i.test(value)) {
+      // Уже загруженное фото или картинка из products.json.
+      images.push(value);
+    } else {
+      return { error: 'invalid_image' };
+    }
+  }
+
+  if (!images.length) return { error: 'images_required' };
+  return { images };
+}
+
+async function prepareEditPoster(env, rawPoster, origin) {
+  const value = String(rawPoster || '').trim();
+  if (!value || !/^data:image\//i.test(value)) return '';
+
+  try {
+    const bytes = base64ToBytes(value);
+    const contentType = detectImageMime(bytes);
+    if (!contentType || bytes.length > MAX_VIDEO_POSTER_BYTES) return '';
+
+    const mediaId = crypto.randomUUID();
+    await env.ORDERS_KV.put(mediaKey(mediaId), bytes, { metadata: { contentType } });
+    return `${origin}/media/${mediaId}`;
+  } catch (error) {
+    return '';
+  }
+}
+
+function giftFields(value) {
+  const gift = Object.hasOwn(GIFT_LABELS, value) ? value : '';
+  const text = gift ? `${GIFT_LABELS[gift]} в подарок` : '';
+  return {
+    gift,
+    gift_short: text,
+    gift_desc: text ? `🎁 ${text}!` : ''
+  };
+}
+
 // Полный список товаров, созданных из мини-приложения. Наличие берём из
 // stock:<id>, чтобы правки в панели применялись и к ним.
 async function getCustomProducts(env) {
@@ -2255,7 +2335,7 @@ export default {
       return json({ ok: true });
     }
 
-    // Ручная правка названия, цены, старой цены, наличия и описания товара.
+    // Правка товара: текст, цена, наличие, описание, фото, видео и подарок.
     if (body.type === 'product') {
       if (!manager) return json({ error: 'manager_only' }, 403);
 
@@ -2278,10 +2358,56 @@ export default {
 
       const now = new Date().toISOString();
       const author = user.username || user.first_name || 'manager';
+      const origin = new URL(request.url).origin;
 
       // Товар, созданный из мини-приложения, правим прямо в custom:<id>,
       // а не через наложение правки на products.json.
       const custom = await env.ORDERS_KV.get(customKey(productId), 'json');
+      const previousOverride = custom ? null : await env.ORDERS_KV.get(productKey(productId), 'json');
+
+      // Новые фото сохраняем в KV, уже загруженные оставляем ссылками.
+      let nextImages = null;
+      if (Array.isArray(body.images)) {
+        const prepared = await prepareEditImages(env, body.images, origin);
+        if (prepared.error) return json({ error: prepared.error }, 400);
+        nextImages = prepared.images;
+      }
+
+      // Видео: заменить, удалить или оставить прежним.
+      const previousVideo = custom ? (custom.video || '') : (previousOverride?.video || '');
+      const previousPoster = custom ? (custom.videoPoster || '') : (previousOverride?.videoPoster || '');
+      let nextVideo = previousVideo;
+      let nextPoster = previousPoster;
+      let videoChanged = false;
+
+      if (body.removeVideo === true) {
+        nextVideo = '';
+        nextPoster = '';
+        videoChanged = true;
+      } else if (typeof body.videoMediaId === 'string' && body.videoMediaId.trim()) {
+        const mediaId = body.videoMediaId.trim();
+        if (!/^[0-9a-f-]{36}$/i.test(mediaId)) return json({ error: 'invalid_video' }, 400);
+
+        const meta = (await env.ORDERS_KV.getWithMetadata(mediaKey(mediaId)))?.metadata;
+        if (!meta?.chunks || !meta.complete || !String(meta.contentType || '').startsWith('video/')) {
+          return json({ error: 'invalid_video' }, 400);
+        }
+
+        nextVideo = `${origin}/media/${mediaId}`;
+        nextPoster = '';
+        videoChanged = true;
+      }
+
+      if (nextVideo && typeof body.videoPoster === 'string' && body.videoPoster.trim()) {
+        const poster = await prepareEditPoster(env, body.videoPoster, origin);
+        if (poster) {
+          nextPoster = poster;
+          videoChanged = true;
+        }
+      }
+
+      const gift = typeof body.gift === 'string' ? giftFields(body.gift) : null;
+
       if (custom) {
         const previousPrice = Number(custom.price) > 0 ? Number(custom.price) : price;
         const updated = {
@@ -2295,9 +2421,22 @@ export default {
         };
 
         if (PRODUCT_CATEGORIES.includes(body.category)) updated.category = body.category;
+        if (nextImages) updated.images = nextImages;
+        if (videoChanged) {
+          updated.video = nextVideo;
+          updated.videoPoster = nextPoster;
+        }
+        if (gift) Object.assign(updated, gift);
 
         await env.ORDERS_KV.put(customKey(productId), JSON.stringify(updated));
         await env.ORDERS_KV.put(stockKey(productId), String(stock));
+
+        await Promise.all([
+          nextImages ? deleteReplacedMedia(env, custom.images, nextImages) : null,
+          videoChanged
+            ? deleteReplacedMedia(env, [previousVideo, previousPoster], [nextVideo, nextPoster])
+            : null
+        ].filter(Boolean));
 
         const backInStock = stock > 0 && Number.isFinite(previousStock) && previousStock <= 0;
         const notified = backInStock
@@ -2305,11 +2444,16 @@ export default {
           : 0;
         const priceDropNotified = await notifyFavoriters(env, productId, title, previousPrice, price);
 
-        return json({ product: { ...updated, stock }, notified, priceDropNotified });
+        return json({
+          product: { ...updated, stock, images: updated.images || custom.images || [] },
+          notified,
+          priceDropNotified
+        });
       }
 
-      const previous = await env.ORDERS_KV.get(productKey(productId), 'json');
-      const previousPrice = Number(previous?.price) > 0 ? Number(previous.price) : BASE_PRICES[productId];
+      const previousPrice = Number(previousOverride?.price) > 0
+        ? Number(previousOverride.price)
+        : BASE_PRICES[productId];
 
       const product = {
         title,
@@ -2320,8 +2464,22 @@ export default {
         updatedBy: author
       };
 
+      if (nextImages) product.images = nextImages;
+      if (videoChanged) {
+        product.video = nextVideo;
+        product.videoPoster = nextPoster;
+      }
+      if (gift) Object.assign(product, gift);
+
       await env.ORDERS_KV.put(productKey(productId), JSON.stringify(product));
       await env.ORDERS_KV.put(stockKey(productId), String(stock));
+
+      await Promise.all([
+        nextImages ? deleteReplacedMedia(env, previousOverride?.images, nextImages) : null,
+        videoChanged
+          ? deleteReplacedMedia(env, [previousVideo, previousPoster], [nextVideo, nextPoster])
+          : null
+      ].filter(Boolean));
 
       // Подписчиков беспокоим только если товар реально вернулся в наличие.
       const backInStock = stock > 0 && Number.isFinite(previousStock) && previousStock <= 0;

@@ -66,9 +66,13 @@ Telegram присылает его только с заголовком `x-teleg
 - `GET /stock` — только наличие, оставлен для старых версий сайта.
 - `POST /` `{ type:'stock', productId, stock, title, price, initData }` — менеджер
   меняет наличие. Если `stock > 0`, всем подписчикам уходит сообщение.
-- `POST /` `{ type:'product', productId, title, price, oldPrice, stock, desc, category?, previousStock, initData }` —
+- `POST /` `{ type:'product', productId, title, price, oldPrice, stock, desc, category?, previousStock, images?, gift?, videoMediaId?, videoPoster?, removeVideo?, initData }` —
   менеджер меняет название (2–120 символов, иначе `400 invalid_title`), цену,
-  старую цену, наличие и описание. Если товар вернулся
+  старую цену, наличие и описание. `images` — полный новый список фото
+  (старые ссылки или data URL новых, до 6); лишние файлы удаляются из KV.
+  `gift` — `''` / `case` / `cable` / `strap`. Видео заменяется через
+  `videoMediaId` (+ `videoPoster`) или удаляется `removeVideo: true`.
+  Если товар вернулся
   в наличие (`previousStock <= 0`, новый `stock > 0`), подписчики получают сообщение.
   Если цена стала ниже прежней, покупателям с этим товаром в избранном уходит
   сообщение от бота; число доставленных — в `priceDropNotified`.

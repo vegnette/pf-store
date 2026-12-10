@@ -1118,6 +1118,24 @@ function applyProductOverrides() {
         changed = true;
       }
     }
+
+    if (Array.isArray(override.images) && override.images.length) {
+      product.images = override.images.filter(Boolean);
+      changed = true;
+    }
+
+    if (override.video !== undefined) {
+      product.video = typeof override.video === 'string' ? override.video : '';
+      product.videoPoster = typeof override.videoPoster === 'string' ? override.videoPoster : '';
+      changed = true;
+    }
+
+    if (typeof override.gift === 'string') {
+      product.gift = Object.hasOwn(GIFT_LABELS, override.gift) ? override.gift : '';
+      product.gift_short = typeof override.gift_short === 'string' ? override.gift_short : '';
+      product.gift_desc = typeof override.gift_desc === 'string' ? override.gift_desc : '';
+      changed = true;
+    }
   });
 
   if (!changed) return;
@@ -3206,9 +3224,9 @@ function buildProductCard(product, options = {}) {
         </div>
         ${stockHtml}
         <div class="card-trust">
-          <span class="card-trust-item" title="Проверка при получении">
+          <span class="card-trust-item" title="Проверено при получении">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
-            Проверка
+            Проверено
           </span>
           <span class="card-trust-item" title="Гарантия 14 дней">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path><polyline points="9 12 11 14 15 10"></polyline></svg>
@@ -4092,6 +4110,12 @@ let pendingProductVideoPreview = '';
 let pendingProductVideoPoster = '';
 let pendingProductVideoMediaId = '';
 
+// Черновики правки медиа конкретного товара в панели менеджера.
+const editVideoFiles = new Map();
+const editVideoPreviews = new Map();
+const editVideoPosters = new Map();
+const editVideoRemoved = new Set();
+
 function fileToDataUrl(file) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -4568,9 +4592,131 @@ function updateEditPreview(card) {
   }, 120);
 }
 
+function editVideoBlockHtml(product) {
+  const id = String(product.id);
+  const removed = editVideoRemoved.has(id);
+  const file = editVideoFiles.get(id);
+  const source = removed ? '' : (editVideoPreviews.get(id) || product.video || '');
+  const poster = removed
+    ? ''
+    : (editVideoPosters.get(id) || product.videoPoster || getProductImages(product)[0] || '');
+
+  if (!source) {
+    return `
+      <label class="edit-video-add">
+        <input type="file" accept="video/*" data-edit-video-input>
+        <span class="edit-video-icon" aria-hidden="true">🎬</span>
+        <span>ДОБАВИТЬ ВИДЕО</span>
+      </label>`;
+  }
+
+  return `
+    <div class="edit-video">
+      <video src="${escapeHtml(source)}" ${poster ? `poster="${escapeHtml(poster)}"` : ''}
+             controls playsinline preload="metadata"></video>
+      <button type="button" data-edit-video-remove aria-label="Удалить видео">✕</button>
+      ${file ? `<span class="edit-video-size">${formatVideoSize(file.size)}</span>` : ''}
+    </div>`;
+}
+
+function renderEditVideoBlock(card) {
+  const product = products.find(item => String(item.id) === card?.dataset.editId);
+  const host = card?.querySelector('[data-edit-video]');
+  if (!product || !host) return;
+  host.innerHTML = editVideoBlockHtml(product);
+}
+
+function appendEditImage(grid, src) {
+  if (!grid) return;
+  const item = document.createElement('div');
+  item.className = 'edit-media-item';
+  item.dataset.editImage = '';
+  item.innerHTML = `
+    <img src="${escapeHtml(src)}" alt="" loading="lazy" decoding="async"
+         onerror="imageFallback(this)">
+    <button type="button" data-edit-image-remove aria-label="Удалить фото">✕</button>`;
+
+  const addLabel = grid.querySelector('.edit-media-add');
+  if (addLabel) grid.insertBefore(item, addLabel);
+  else grid.appendChild(item);
+}
+
+async function handleEditPhotos(input) {
+  const card = input.closest('[data-edit-id]');
+  const grid = card?.querySelector('[data-edit-photos]');
+  if (!grid) return;
+
+  const free = MAX_PRODUCT_PHOTOS - grid.querySelectorAll('[data-edit-image]').length;
+  if (free <= 0) {
+    showToast(`Можно добавить не больше ${MAX_PRODUCT_PHOTOS} фото`, 'error');
+    input.value = '';
+    return;
+  }
+
+  const files = Array.from(input.files || []).slice(0, free);
+  if (!files.length) return;
+
+  for (const file of files) {
+    if (!file.type.startsWith('image/')) continue;
+    try {
+      appendEditImage(grid, await preparePhoto(file));
+    } catch (error) {
+      showToast('Не удалось прочитать фото', 'error');
+    }
+  }
+
+  input.value = '';
+}
+
+async function handleEditVideo(input) {
+  const card = input.closest('[data-edit-id]');
+  const product = products.find(item => String(item.id) === card?.dataset.editId);
+  if (!card || !product) return;
+
+  const file = input.files?.[0];
+  input.value = '';
+  if (!file) return;
+
+  if (!file.type.startsWith('video/')) {
+    showToast('Выберите видеофайл', 'error');
+    return;
+  }
+
+  if (file.size > MAX_VIDEO_UPLOAD_BYTES) {
+    showToast('Видео больше 120 МБ — обрежьте ролик', 'error');
+    return;
+  }
+
+  const id = String(product.id);
+  const oldPreview = editVideoPreviews.get(id);
+  if (oldPreview) URL.revokeObjectURL(oldPreview);
+
+  editVideoFiles.set(id, file);
+  editVideoPreviews.set(id, URL.createObjectURL(file));
+  editVideoPosters.delete(id);
+  editVideoRemoved.delete(id);
+  renderEditVideoBlock(card);
+
+  extractVideoPoster(file).then(poster => {
+    if (editVideoFiles.get(id) !== file || !poster) return;
+    editVideoPosters.set(id, poster);
+    renderEditVideoBlock(card);
+  }).catch(() => {});
+}
+
+function resetEditMediaDrafts() {
+  editVideoPreviews.forEach(url => URL.revokeObjectURL(url));
+  editVideoFiles.clear();
+  editVideoPreviews.clear();
+  editVideoPosters.clear();
+  editVideoRemoved.clear();
+}
+
 function renderEditList() {
   const container = document.getElementById('editList');
   if (!container) return;
+
+  resetEditMediaDrafts();
 
   if (!productsLoaded) {
     container.innerHTML = '<div class="edit-loading">Загружаем каталог…</div>';
@@ -4660,9 +4806,21 @@ function renderEditList() {
 
   const cards = products.map(product => {
     const image = getProductImages(product)[0] || NO_PHOTO;
+    const images = getProductImages(product);
     const desc = typeof product.desc === 'string' ? product.desc : '';
     const stock = Number(product.stock) || 0;
     const customNote = product.custom ? ' · добавлен с телефона' : '';
+
+    const imagesHtml = images.map((src, index) => `
+      <div class="edit-media-item" data-edit-image>
+        <img src="${escapeHtml(src)}" alt="" loading="lazy" decoding="async"
+             onerror="imageFallback(this)">
+        <button type="button" data-edit-image-remove aria-label="Удалить фото ${index + 1}">✕</button>
+      </div>`).join('');
+
+    const giftSelect = `<option value="">Без подарка</option>` + Object.entries(GIFT_LABELS)
+      .map(([value, label]) => `<option value="${value}"${product.gift === value ? ' selected' : ''}>${escapeHtml(label)}</option>`)
+      .join('');
 
     return `
       <article class="edit-card" data-edit-id="${product.id}">
@@ -4676,6 +4834,17 @@ function renderEditList() {
               ${stock > 0 ? `в наличии ${stock} шт.` : 'нет в наличии'}${customNote}
             </div>
           </div>
+        </div>
+
+        <div class="edit-media">
+          <div class="edit-media-grid" data-edit-photos>
+            ${imagesHtml}
+            <label class="edit-media-add">
+              <input type="file" accept="image/*" multiple data-edit-photos-input>
+              <span class="edit-media-plus" aria-hidden="true">＋</span>
+            </label>
+          </div>
+          <div class="edit-media-video" data-edit-video>${editVideoBlockHtml(product)}</div>
         </div>
 
         <label class="edit-field edit-field--title">
@@ -4712,6 +4881,11 @@ function renderEditList() {
             ).join('')}
           </select>
         </label>` : ''}
+
+        <label class="edit-field edit-field--wide">
+          <span>ПОДАРОК</span>
+          <select data-edit-field="gift">${giftSelect}</select>
+        </label>
 
         <label class="edit-field edit-field--wide">
           <span>ОПИСАНИЕ</span>
@@ -4784,7 +4958,10 @@ async function saveProductData(product, payload) {
         invalid_title: 'Название: от 2 до 120 символов',
         invalid_price: 'Проверьте цену',
         invalid_old_price: 'Проверьте старую цену',
-        invalid_product: 'Товар не найден'
+        invalid_product: 'Товар не найден',
+        invalid_image: 'Фото не подходит — выберите JPG, PNG или WebP',
+        image_too_large: 'Фото слишком большое — попробуйте другое',
+        invalid_video: 'Видео не подходит — выберите MP4, MOV или WebM'
       };
       showToast(messages[data.error] || 'Не удалось сохранить товар', 'error');
       return null;
@@ -4810,6 +4987,7 @@ async function saveProductFromEditCard(button) {
   const stockInput = card.querySelector('[data-edit-field="stock"]');
   const descInput = card.querySelector('[data-edit-field="desc"]');
   const categoryInput = card.querySelector('[data-edit-field="category"]');
+  const giftInput = card.querySelector('[data-edit-field="gift"]');
   const statusEl = card.querySelector('[data-edit-status]');
 
   const title = String(titleInput?.value || '').replace(/\s+/g, ' ').trim().slice(0, 120);
@@ -4818,6 +4996,10 @@ async function saveProductFromEditCard(button) {
   const stock = Math.max(0, Math.min(999, Math.round(Number(stockInput?.value) || 0)));
   const desc = String(descInput?.value || '').trim().slice(0, 4000);
   const category = categoryInput && CATEGORY_LABELS[categoryInput.value] ? categoryInput.value : '';
+  const gift = giftInput && Object.hasOwn(GIFT_LABELS, giftInput.value) ? giftInput.value : '';
+  const images = [...card.querySelectorAll('[data-edit-image] img')]
+    .map(img => img.getAttribute('src'))
+    .filter(Boolean);
 
   if (title.length < 2) {
     showToast('Название: минимум 2 символа', 'error');
@@ -4837,16 +5019,61 @@ async function saveProductFromEditCard(button) {
     return;
   }
 
+  if (!images.length) {
+    showToast('Оставьте хотя бы одно фото', 'error');
+    return;
+  }
+
+  const productId = String(product.id);
+  const videoFile = editVideoFiles.get(productId);
+  const removeVideo = editVideoRemoved.has(productId);
   const previousStock = Number(product.stock) || 0;
+
   button.disabled = true;
   button.textContent = 'СОХРАНЯЮ…';
   if (statusEl) statusEl.textContent = '';
 
-  const data = await saveProductData(product, { title, price, oldPrice, stock, desc, category, previousStock });
+  let videoMediaId = '';
+  let videoPoster = '';
+
+  if (!removeVideo && videoFile) {
+    if (statusEl) statusEl.textContent = 'Загружаем видео…';
+    try {
+      videoMediaId = await uploadVideoInChunks(videoFile, percent => {
+        button.textContent = `ВИДЕО ${percent}%`;
+        if (statusEl) statusEl.textContent = `Загружаем видео… ${percent}%`;
+      });
+      videoPoster = editVideoPosters.get(productId) || '';
+    } catch (error) {
+      button.disabled = false;
+      button.textContent = 'СОХРАНИТЬ';
+      const message = /[А-Яа-я]/.test(String(error?.message || ''))
+        ? error.message
+        : 'Не удалось загрузить видео';
+      showToast(message, 'error');
+      return;
+    }
+  }
+
+  const data = await saveProductData(product, {
+    title,
+    price,
+    oldPrice,
+    stock,
+    desc,
+    category,
+    previousStock,
+    images,
+    gift,
+    ...(videoMediaId ? { videoMediaId, videoPoster } : {}),
+    ...(removeVideo ? { removeVideo: true } : {})
+  });
 
   button.disabled = false;
   button.textContent = 'СОХРАНИТЬ';
   if (!data) return;
+
+  const saved = data.product && typeof data.product === 'object' ? data.product : {};
 
   product.title = title;
   product.price = price;
@@ -4861,14 +5088,62 @@ async function saveProductFromEditCard(button) {
     delete product.descOverridden;
   }
 
+  product.images = Array.isArray(saved.images) && saved.images.length ? saved.images : images;
+  if (removeVideo) {
+    product.video = '';
+    product.videoPoster = '';
+  } else if (videoMediaId) {
+    product.video = typeof saved.video === 'string' ? saved.video : product.video;
+    product.videoPoster = typeof saved.videoPoster === 'string' ? saved.videoPoster : '';
+  }
+
+  if (giftInput) {
+    product.gift = typeof saved.gift === 'string' ? saved.gift : gift;
+    product.gift_short = typeof saved.gift_short === 'string' ? saved.gift_short : '';
+    product.gift_desc = typeof saved.gift_desc === 'string' ? saved.gift_desc : '';
+  }
+
+  // Новые фото теперь лежат в /media — подменяем тяжёлые data URL в превью.
+  const imageNodes = card.querySelectorAll('[data-edit-image] img');
+  product.images.forEach((src, index) => {
+    if (imageNodes[index] && imageNodes[index].getAttribute('src') !== src) {
+      imageNodes[index].setAttribute('src', src);
+    }
+  });
+
   // Для товаров из мини-приложения правка уже лежит в custom:<id>,
   // поэтому локальное наложение не нужно — иначе оно переживёт перезагрузку.
   if (product.custom) {
-    delete productOverrides[String(product.id)];
+    delete productOverrides[productId];
   } else {
-    productOverrides[String(product.id)] = { title, price, oldPrice, desc };
+    const override = {
+      title,
+      price,
+      oldPrice,
+      desc,
+      images: product.images,
+      gift: product.gift || '',
+      gift_short: product.gift_short || '',
+      gift_desc: product.gift_desc || ''
+    };
+
+    if (videoMediaId || removeVideo) {
+      override.video = product.video || '';
+      override.videoPoster = product.videoPoster || '';
+    }
+
+    productOverrides[productId] = override;
   }
-  stockOverrides[String(product.id)] = stock;
+  stockOverrides[productId] = stock;
+
+  // Черновик видео больше не нужен: в карточке уже сохранённый ролик.
+  const preview = editVideoPreviews.get(productId);
+  if (preview) URL.revokeObjectURL(preview);
+  editVideoFiles.delete(productId);
+  editVideoPreviews.delete(productId);
+  editVideoPosters.delete(productId);
+  editVideoRemoved.delete(productId);
+  renderEditVideoBlock(card);
 
   const cardTitle = card.querySelector('.edit-card-title');
   if (cardTitle) cardTitle.textContent = title;
@@ -5992,6 +6267,28 @@ function bindEvents() {
       return;
     }
 
+    const removeEditPhoto = event.target.closest('[data-edit-image-remove]');
+    if (removeEditPhoto) {
+      removeEditPhoto.closest('[data-edit-image]')?.remove();
+      return;
+    }
+
+    const removeEditVideo = event.target.closest('[data-edit-video-remove]');
+    if (removeEditVideo) {
+      const card = removeEditVideo.closest('[data-edit-id]');
+      const productId = card?.dataset.editId;
+      if (!card || !productId) return;
+
+      const preview = editVideoPreviews.get(productId);
+      if (preview) URL.revokeObjectURL(preview);
+      editVideoFiles.delete(productId);
+      editVideoPreviews.delete(productId);
+      editVideoPosters.delete(productId);
+      editVideoRemoved.add(productId);
+      renderEditVideoBlock(card);
+      return;
+    }
+
     const deleteButton = event.target.closest('[data-edit-delete]');
     if (deleteButton) {
       const card = deleteButton.closest('[data-edit-id]');
@@ -6016,7 +6313,19 @@ function bindEvents() {
     }
 
     const videoInput = event.target.closest('[data-create-video-input]');
-    if (videoInput) handleCreateVideo(videoInput);
+    if (videoInput) {
+      handleCreateVideo(videoInput);
+      return;
+    }
+
+    const editPhotosInput = event.target.closest('[data-edit-photos-input]');
+    if (editPhotosInput) {
+      handleEditPhotos(editPhotosInput);
+      return;
+    }
+
+    const editVideoInput = event.target.closest('[data-edit-video-input]');
+    if (editVideoInput) handleEditVideo(editVideoInput);
   });
 
   // Режим менеджера: превью справа обновляется при вводе
