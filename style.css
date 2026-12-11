@@ -520,10 +520,6 @@ button { touch-action: manipulation; }
 
 .about-section { padding: 0 16px 24px; }
 .about-section-title { font-size: 18px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.5px; color: var(--accent); margin-bottom: 14px; }
-.about-section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 0 16px; margin-bottom: 12px; }
-.about-section--flush { padding-left: 0; padding-right: 0; }
-.about-section--flush .reviews-carousel { padding-bottom: 4px; }
-.reviews-hint { font-size: 11px; color: var(--text-3); text-transform: uppercase; letter-spacing: 0.5px; white-space: nowrap; }
 
 .about-steps { display: flex; flex-direction: column; }
 .about-steps-hint {
@@ -695,12 +691,6 @@ button.about-step:focus-visible { outline: 2px solid var(--accent); outline-offs
 .about-cta-title { font-size: 16px; font-weight: 800; text-transform: uppercase; margin-bottom: 6px; }
 .about-cta-text { font-size: 13px; color: var(--text-2); line-height: 1.5; margin-bottom: 16px; }
 .about-cta-btn { display: inline-flex; align-items: center; justify-content: center; background: var(--accent); color: #000; text-decoration: none; font-weight: 800; font-size: 13px; text-transform: uppercase; letter-spacing: 0.5px; padding: 14px 22px; border-radius: var(--radius); }
-
-/* КАРУСЕЛЬ ОТЗЫВОВ */
-.reviews-carousel { overflow-x: auto; padding: 0 16px 20px; scrollbar-width: none; }
-.reviews-carousel::-webkit-scrollbar { display: none; }
-.reviews-track { display: flex; gap: 12px; width: max-content; }
-.reviews-track img { height: 200px; width: auto; border-radius: var(--radius); border: 1px solid var(--border); object-fit: cover; box-shadow: 0 4px 10px rgba(0,0,0,0.5); cursor: zoom-in; }
 
 /* Навигация */
 .bottom-nav { position: fixed; bottom: 0; left: 0; right: 0; background: rgba(5, 5, 5, 0.95); backdrop-filter: blur(20px); border-top: 1px solid var(--border); display: flex; justify-content: space-around; padding: 8px 0 max(8px, env(safe-area-inset-bottom)); z-index: 99; }
@@ -1423,7 +1413,6 @@ button.about-step:focus-visible { outline: 2px solid var(--accent); outline-offs
   .control-btn:hover { border-color: var(--accent); }
   .sort-select:hover { border-color: var(--accent); }
   .qty-btn:hover { border-color: var(--accent); color: var(--accent); }
-  .reviews-track img:hover { border-color: var(--accent); }
   .modal-close:hover { background: rgba(255, 255, 255, 0.2); }
   .header-tg-btn:hover { transform: scale(1.05); }
 }
@@ -2023,26 +2012,6 @@ button.about-step:focus-visible { outline: 2px solid var(--accent); outline-offs
 }
 .profile-price-hint { margin-top: 3px; color: var(--accent) !important; }
 
-.review-cta {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 44px;
-  margin: 0 16px 20px;
-  padding: 12px 16px;
-  border: 1px solid rgba(109, 223, 200, 0.38);
-  border-radius: 999px;
-  background: rgba(109, 223, 200, 0.07);
-  color: var(--accent);
-  font-size: 11px;
-  font-weight: 800;
-  letter-spacing: 0.5px;
-  text-transform: uppercase;
-  cursor: pointer;
-  transition: background 0.2s, transform 0.15s;
-}
-.review-cta:active { transform: scale(0.98); background: rgba(109, 223, 200, 0.13); }
-
 /* Недавно просмотренные */
 .recent-section { padding: 4px 16px 28px; }
 .recent-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
@@ -2285,7 +2254,6 @@ textarea:focus-visible,
 @media (hover: hover) and (pointer: fine) {
   .recent-card:hover,
   .similar-card:hover { border-color: rgba(109, 223, 200, 0.5); }
-  .review-cta:hover { background: rgba(109, 223, 200, 0.13); }
   .checkout-radio:hover { border-color: rgba(109, 223, 200, 0.35); }
   .recent-clear:hover { color: var(--danger); }
 }

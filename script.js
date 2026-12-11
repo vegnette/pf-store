@@ -5896,32 +5896,6 @@ function openInfoModal(type) {
 }
 
 // ============================================================
-// ОТЗЫВЫ
-// ============================================================
-
-function loadReviews() {
-  const track = document.getElementById('reviewsTrack');
-  if (!track) return;
-
-  const reviewImages = Array.from({ length: 6 }, (_, index) => `./images/otz/${index + 1}.webp`);
-
-  track.innerHTML = reviewImages.map((src, index) => `
-    <img src="${src}" alt="Отзыв клиента ${index + 1}" loading="lazy" decoding="async"
-         onclick="openLightbox('${src}', 'Отзыв клиента ${index + 1}')"
-         onerror="imageFallback(this)">
-  `).join('');
-}
-
-function openReviewPrompt() {
-  const url = `${location.origin}${location.pathname}`;
-  const text = `Здравствуйте! Хочу оставить отзыв о PF Store. Что нужно прислать? Ссылка на магазин: ${url}`;
-  openTelegramLink(`https://t.me/${TELEGRAM_USERNAME}?text=${encodeURIComponent(text)}`);
-  playSound('tap');
-  triggerHaptic('selection');
-  showToast('Откроется чат с менеджером', 'success');
-}
-
-// ============================================================
 // SEO: ДИНАМИЧЕСКИЕ МЕТА-ТЕГИ
 // ============================================================
 
@@ -6134,7 +6108,6 @@ function setView(view) {
 
   if (header) header.classList.remove('hidden');
 
-  if (view === 'about') loadReviews();
   if (view === 'favorites') renderFavorites();
   if (view === 'edit') renderEditList();
   if (view === 'home') renderResumeBanner();
@@ -6563,8 +6536,7 @@ function bindEvents() {
     openProduct(Number(card.dataset.similar));
   });
 
-  // Отзывы и установка приложения
-  document.getElementById('reviewCta')?.addEventListener('click', openReviewPrompt);
+  // Установка приложения
   document.getElementById('profileInstallBtn')?.addEventListener('click', promptInstall);
 
   // Фильтры
