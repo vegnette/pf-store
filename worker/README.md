@@ -44,6 +44,11 @@ Webhook: `POST /telegram`, адрес `https://pf-store-orders.vegnette.workers.
 Telegram присылает его только с заголовком `x-telegram-bot-api-secret-token`,
 значение которого совпадает с секретом `TG_WEBHOOK_SECRET`.
 
+При первом сообщении за сутки Worker проверяет вебхуки обоих ботов и при
+необходимости переставляет их на этот адрес с `allowed_updates`
+`message`, `edited_message`, `callback_query`. Без `callback_query` кнопки
+статусов заказов и выбора товара для отзыва не работают.
+
 Команды бота:
 
 - `/start` — приветствие и кнопка «Открыть магазин»;
@@ -142,11 +147,13 @@ Telegram присылает его только с заголовком `x-teleg
   `{"reviews":[{"id","productId","text","at","verified","author":{"name","username"},"source":{"type","link"}}],"count":1}`.
   ID автора и служебные чаты наружу не отдаются.
 - Бот: перешлите сообщение клиента → придёт вопрос «К какому товару добавить
-  отзыв?» с кнопками товаров. Нажатие приходит как callback
+  отзыв?» с кнопками товаров и их номерами. Нажатие приходит как callback
   `rvsel:<reviewId>:<productId>`; Worker проверяет, что нажал менеджер,
-  сохраняет отзыв и убирает клавиатуру.
-- Черновик отзыва хранится час: `reviewpending:<reviewId>`
-  (`{"id","text","author","source","addedBy",…}`).
+  сохраняет отзыв и убирает клавиатуру. Если кнопки не нажимаются, менеджер
+  может ответить номером товара обычным сообщением — это резервный путь.
+- Черновик отзыва и номерной список хранятся сутки: `reviewpending:<reviewId>`
+  (`{"id","text","author","source","addedBy","productIds",…}`) и
+  `reviewdraft:<managerId>` (`{"reviewId","productIds"}`).
 - Опубликованный отзыв: `review:<productId>:<reviewId>`
   (`{"id","productId","text","author","source","addedBy","at","verified":true}`).
 - При удалении товара его отзывы удаляются вместе с фото, видео и подписками.

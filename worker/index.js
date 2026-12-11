@@ -25,6 +25,7 @@ const CORS = {
 
 const MAX_AUTH_AGE_SECONDS = 24 * 60 * 60;
 const STORE_URL = 'https://vegnette.github.io/pf-store/';
+const WORKER_URL = 'https://pf-store-orders.vegnette.workers.dev';
 const MANAGER_USERNAME = 'PF_Store_manager';
 
 // Четыре этапа заказа + отмена. Старые статусы приводим к новым.
@@ -62,8 +63,8 @@ const BASE_PRODUCT_TITLES = {
   5: 'Ray-Ban с камерой 4K'
 };
 
-// Черновик отзыва живёт час: менеджер должен успеть выбрать товар.
-const PENDING_REVIEW_TTL_SECONDS = 60 * 60;
+// Черновик отзыва живёт сутки: менеджер успевает выбрать товар.
+const PENDING_REVIEW_TTL_SECONDS = 24 * 60 * 60;
 const MAX_REVIEW_TEXT = 2000;
 const MAX_PRODUCT_IMAGES = 6;
 const MAX_MEDIA_BYTES = 2.5 * 1024 * 1024;
@@ -295,6 +296,110 @@ function editTelegramMessage(env, token, chatId, messageId, text, replyMarkup) {
     disable_web_page_preview: true,
     ...(replyMarkup ? { reply_markup: replyMarkup } : {})
   });
+}
+
+// Оба бота магазина. Отправка «с любого» спасает, если у одного из них
+// менеджер не нажал /start или вебхук настроен иначе.
+function botTokenList(env) {
+  return [...new Set([env.BOT_TOKEN_MAIN, env.BOT_TOKEN].filter(Boolean))];
+}
+
+async function sendTelegramAny(env, chatId, text, replyMarkup) {
+  for (const token of botTokenList(env)) {
+    if (await sendTelegram(env, token, chatId, text, replyMarkup)) return token;
+  }
+  return '';
+}
+
+async function answerCallbackAny(env, callbackId, text, showAlert = false) {
+  for (const token of botTokenList(env)) {
+    const result = await answerCallback(env, token, callbackId, text, showAlert);
+    if (result) return true;
+  }
+  return false;
+}
+
+async function editTelegramMessageAny(env, chatId, messageId, text, replyMarkup) {
+  for (const token of botTokenList(env)) {
+    const result = await editTelegramMessage(env, token, chatId, messageId, text, replyMarkup);
+    if (result) return true;
+  }
+  return false;
+}
+
+// Раз в сутки проверяем, что вебхуки обоих ботов смотрят на этот Worker
+// и принимают callback_query. Иначе кнопки «выбрать товар» не доходят.
+async function ensureTelegramWebhooks(env, origin) {
+  const key = `webhookfix:${new Date().toISOString().slice(0, 10)}`;
+  const fixed = await env.ORDERS_KV.get(key);
+  if (fixed) return;
+
+  const webhookUrl = `${origin}/telegram`;
+  const payload = {
+    url: webhookUrl,
+    secret_token: env.TG_WEBHOOK_SECRET || undefined,
+    allowed_updates: ['message', 'edited_message', 'callback_query'],
+    drop_pending_updates: false
+  };
+
+  let failed = false;
+  const state = [];
+
+  await Promise.all(botTokenList(env).map(async (token, index) => {
+    try {
+      const me = await (await fetch(`https://api.telegram.org/bot${token}/getMe`)).json();
+      if (!me?.ok) {
+        // Один из старых токенов может быть отозван — это не повод
+        // проверять вебхуки заново на каждом сообщении.
+        state.push({ slot: index, username: '', error: me?.description || 'getMe failed' });
+        return;
+      }
+
+      const info = await (await fetch(`https://api.telegram.org/bot${token}/getWebhookInfo`)).json();
+      const current = info?.result || {};
+      const allowed = Array.isArray(current.allowed_updates) ? current.allowed_updates : null;
+      const needsFix = current.url !== webhookUrl
+        || !allowed
+        || !allowed.includes('callback_query');
+
+      const entry = {
+        slot: index,
+        username: me.result?.username || '',
+        url: current.url || '',
+        allowed,
+        fixed: needsFix
+      };
+
+      if (needsFix) {
+        const response = await fetch(`https://api.telegram.org/bot${token}/setWebhook`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const result = await response.json().catch(() => null);
+        entry.setOk = Boolean(response.ok && result?.ok);
+        if (!entry.setOk) {
+          failed = true;
+          entry.setError = result?.description || `http_${response.status}`;
+        }
+      }
+
+      state.push(entry);
+    } catch (error) {
+      failed = true;
+      state.push({ slot: index, error: String(error?.message || error) });
+      console.error('webhook_fix_failed', String(error?.message || error));
+    }
+  }));
+
+  await env.ORDERS_KV.put('webhookstate', JSON.stringify({
+    at: new Date().toISOString(),
+    state
+  }), { expirationTtl: 7 * 24 * 60 * 60 });
+
+  if (!failed) {
+    await env.ORDERS_KV.put(key, '1', { expirationTtl: 2 * 24 * 60 * 60 });
+  }
 }
 
 // Кнопки, которые менеджер видит прямо под уведомлением о заказе.
@@ -616,6 +721,10 @@ function reviewKey(productId, reviewId) {
 
 function pendingReviewKey(reviewId) {
   return `reviewpending:${reviewId}`;
+}
+
+function reviewDraftKey(userId) {
+  return `reviewdraft:${userId}`;
 }
 
 async function listProductReviews(env, productId) {
@@ -1570,32 +1679,15 @@ async function orderRateLimit(env, userId, orderId) {
   return 0;
 }
 
-async function handleReviewSelection(env, query, reviewId, productId) {
-  const token = managerToken(env);
-  const from = query.from || {};
-
-  if (!isManager(from, env)) {
-    await answerCallback(env, token, query.id, 'Нет прав менеджера', true);
-    return;
-  }
-
-  if (!reviewId || !productId) {
-    await answerCallback(env, token, query.id, 'Не удалось выбрать товар', true);
-    return;
-  }
+async function savePendingReview(env, reviewId, productId) {
+  if (!reviewId || !productId) return { error: 'invalid' };
 
   const pending = await env.ORDERS_KV.get(pendingReviewKey(reviewId), 'json');
-  if (!pending) {
-    await answerCallback(env, token, query.id, 'Отзыв устарел. Перешлите сообщение клиента заново.', true);
-    return;
-  }
+  if (!pending) return { error: 'expired' };
 
   const choices = await reviewProductChoices(env);
   const product = choices.find(item => String(item.id) === String(productId));
-  if (!product) {
-    await answerCallback(env, token, query.id, 'Товар не найден или удалён', true);
-    return;
-  }
+  if (!product) return { error: 'product_missing' };
 
   const review = {
     id: pending.id || reviewId,
@@ -1611,7 +1703,39 @@ async function handleReviewSelection(env, query, reviewId, productId) {
   await env.ORDERS_KV.put(reviewKey(review.productId, review.id), JSON.stringify(review));
   await env.ORDERS_KV.delete(pendingReviewKey(reviewId));
 
-  await answerCallback(env, token, query.id, `Отзыв добавлен: ${product.title}`);
+  const managerId = pending.addedBy?.id;
+  if (managerId) await env.ORDERS_KV.delete(reviewDraftKey(managerId));
+
+  return { ok: true, review, product };
+}
+
+async function handleReviewSelection(env, query, reviewId, productId) {
+  const from = query.from || {};
+
+  if (!isManager(from, env)) {
+    await answerCallbackAny(env, query.id, 'Нет прав менеджера', true);
+    return;
+  }
+
+  const result = await savePendingReview(env, reviewId, productId);
+
+  if (result.error === 'expired') {
+    await answerCallbackAny(env, query.id, 'Отзыв устарел. Перешлите сообщение клиента заново.', true);
+    return;
+  }
+
+  if (result.error === 'product_missing') {
+    await answerCallbackAny(env, query.id, 'Товар не найден или удалён', true);
+    return;
+  }
+
+  if (!result.ok) {
+    await answerCallbackAny(env, query.id, 'Не удалось выбрать товар', true);
+    return;
+  }
+
+  const { review, product } = result;
+  await answerCallbackAny(env, query.id, `Отзыв добавлен: ${product.title}`);
 
   const confirmation = [
     `✅ Отзыв добавлен к товару «${product.title}».`,
@@ -1619,9 +1743,8 @@ async function handleReviewSelection(env, query, reviewId, productId) {
     'Сообщение было переслано из Telegram, поэтому в карточке видно, от кого отзыв.'
   ].join('\n');
 
-  await editTelegramMessage(
+  await editTelegramMessageAny(
     env,
-    token,
     query.message?.chat?.id,
     query.message?.message_id,
     confirmation,
@@ -1663,6 +1786,7 @@ async function handleForwardedReview(env, message, sender, forwarded) {
   }
 
   const reviewId = crypto.randomUUID();
+  const productIds = choices.slice(0, 40).map(product => String(product.id));
   const pending = {
     id: reviewId,
     text: reviewText.slice(0, MAX_REVIEW_TEXT),
@@ -1679,6 +1803,7 @@ async function handleForwardedReview(env, message, sender, forwarded) {
       name: sender.first_name || '',
       username: sender.username || ''
     },
+    productIds,
     createdAt: new Date().toISOString()
   };
 
@@ -1688,12 +1813,25 @@ async function handleForwardedReview(env, message, sender, forwarded) {
     { expirationTtl: PENDING_REVIEW_TTL_SECONDS }
   );
 
+  // Резервный способ на случай, если кнопки не доходят: ответ номером.
+  if (sender.id) {
+    await env.ORDERS_KV.put(
+      reviewDraftKey(sender.id),
+      JSON.stringify({ reviewId, productIds, createdAt: pending.createdAt }),
+      { expirationTtl: PENDING_REVIEW_TTL_SECONDS }
+    );
+  }
+
   const keyboard = {
     inline_keyboard: choices.slice(0, 40).map(product => [{
       text: truncateText(product.title, 48),
       callback_data: `rvsel:${reviewId}:${product.id}`
     }])
   };
+
+  const numbered = choices.slice(0, 12).map((product, index) => (
+    `${index + 1}. ${truncateText(product.title, 48)}`
+  ));
 
   const prompt = [
     '📝 Отзыв из Telegram',
@@ -1704,10 +1842,45 @@ async function handleForwardedReview(env, message, sender, forwarded) {
     '',
     `«${truncateText(reviewText, 500)}»`,
     '',
-    'К какому товару добавить отзыв?'
+    'К какому товару добавить отзыв?',
+    'Нажмите кнопку — или ответьте номером товара:',
+    ...numbered
   ].join('\n');
 
-  await sendTelegram(env, token, chatId, prompt, keyboard);
+  await sendTelegramAny(env, chatId, prompt, keyboard);
+}
+
+// Резервный выбор товара обычным сообщением с номером.
+async function handleReviewNumberReply(env, message, sender, index) {
+  const draft = await env.ORDERS_KV.get(reviewDraftKey(sender.id), 'json');
+  if (!draft?.reviewId) return false;
+
+  const productIds = Array.isArray(draft.productIds) ? draft.productIds.map(String) : [];
+  const productId = productIds[index - 1];
+
+  if (!productId) {
+    await sendTelegramAny(env, message.chat.id, `Нет товара с номером ${index}. Выберите номер из списка.`);
+    return true;
+  }
+
+  const result = await savePendingReview(env, draft.reviewId, productId);
+
+  if (result.error === 'expired') {
+    await sendTelegramAny(env, message.chat.id, 'Отзыв устарел. Перешлите сообщение клиента заново.');
+    return true;
+  }
+
+  if (!result.ok) {
+    await sendTelegramAny(env, message.chat.id, 'Товар не найден или удалён. Перешлите отзыв заново.');
+    return true;
+  }
+
+  await sendTelegramAny(env, message.chat.id, [
+    `✅ Отзыв добавлен к товару «${result.product.title}».`,
+    `Автор: ${reviewAuthorLabel(result.review.author)}.`
+  ].join('\n'));
+
+  return true;
 }
 
 async function handleCallbackQuery(env, query) {
@@ -1798,6 +1971,12 @@ async function handleTelegramUpdate(env, update) {
     return;
   }
 
+  // Если кнопки не нажимаются, менеджер может ответить номером товара.
+  if (isManager(sender, env) && /^\d{1,2}$/.test(text)) {
+    const handled = await handleReviewNumberReply(env, message, sender, Number(text));
+    if (handled) return;
+  }
+
   if (text && senderId && !sender.is_bot) {
     await appendCustomerMessage(
       env,
@@ -1884,8 +2063,18 @@ export default {
         return json({ error: 'forbidden' }, 403);
       }
 
+      // Раз в сутки чиним вебхуки: без callback_query кнопки не работают.
+      await ensureTelegramWebhooks(env, url.origin).catch(() => {});
+
       const update = await request.json().catch(() => null);
-      if (update) await handleTelegramUpdate(env, update);
+      if (update) {
+        try {
+          await handleTelegramUpdate(env, update);
+        } catch (error) {
+          console.error('telegram_update_failed', String(error?.stack || error));
+          return json({ error: 'update_failed' }, 500);
+        }
+      }
       return json({ ok: true });
     }
 
@@ -2602,6 +2791,10 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(sendDailyReport(env));
+    // Вебхуки проверяем почасово, отчёт отправляем только по утреннему крону.
+    ctx.waitUntil(ensureTelegramWebhooks(env, WORKER_URL).catch(() => {}));
+    if (event.cron === '0 14 * * *') {
+      ctx.waitUntil(sendDailyReport(env));
+    }
   }
 };
