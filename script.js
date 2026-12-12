@@ -44,6 +44,8 @@ const NO_PHOTO = './images/no-photo.svg';
 const SORT_MODES = ['popular', 'price-asc', 'price-desc', 'discount', 'new'];
 const MAX_PRODUCT_PHOTOS = 6;
 const MAX_VIDEO_UPLOAD_BYTES = 120 * 1024 * 1024;
+// Фиксированная предоплата за бронь — без процентов и комиссий.
+const RESERVATION_DEPOSIT_RUB = 100;
 // Большое видео грузим кусками: 6 МБ — компромисс между числом запросов
 // и тем, чтобы каждый кусок точно влезал в лимит KV.
 const VIDEO_CHUNK_SIZE = 6 * 1024 * 1024;
@@ -985,7 +987,7 @@ async function reserveProduct(product) {
   }
 
   const button = document.getElementById('reserveBtn');
-  const deposit = Math.max(1, Math.round((Number(product.price) || 0) * 0.2));
+  const deposit = RESERVATION_DEPOSIT_RUB;
   if (button) {
     button.disabled = true;
     button.textContent = 'ОТПРАВЛЯЕМ…';
@@ -1033,7 +1035,7 @@ async function reserveProduct(product) {
   } finally {
     if (button) {
       button.disabled = false;
-      button.textContent = `ЗАБРОНИРОВАТЬ · ${formatPrice(deposit)}`;
+      button.textContent = `ЗАБРОНИРОВАТЬ ЗА ${formatPrice(deposit)}`;
     }
   }
 }
@@ -4030,12 +4032,14 @@ function openProduct(id) {
   refreshProductReviews(product.id);
 
   const reserveBtn = document.getElementById('reserveBtn');
+  const reserveHint = document.getElementById('reserveHint');
   if (reserveBtn) {
     const stock = Number(product.stock) || 0;
-    const deposit = Math.max(1, Math.round((Number(product.price) || 0) * 0.2));
+    const deposit = RESERVATION_DEPOSIT_RUB;
     reserveBtn.hidden = stock <= 0;
-    reserveBtn.textContent = `ЗАБРОНИРОВАТЬ · ${formatPrice(deposit)}`;
+    reserveBtn.textContent = `ЗАБРОНИРОВАТЬ ЗА ${formatPrice(deposit)}`;
     reserveBtn.onclick = () => reserveProduct(product);
+    if (reserveHint) reserveHint.hidden = stock <= 0;
   }
 
   const managerBtn = document.getElementById('askManagerBtn');

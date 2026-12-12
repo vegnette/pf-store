@@ -97,9 +97,9 @@ const CART_REMINDER_AFTER_MS = 60 * 60 * 1000;
 const CART_REMINDER_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 const CART_TTL_SECONDS = 7 * 24 * 60 * 60;
 
-// Бронь: предоплата 20% переводом менеджеру, держим 2 часа.
+// Бронь: фиксированная предоплата 100 ₽ переводом менеджеру, держим 2 часа.
 const RESERVATION_TTL_MS = 2 * 60 * 60 * 1000;
-const RESERVATION_DEPOSIT_PERCENT = 20;
+const RESERVATION_DEPOSIT_RUB = 100;
 const RESERVATION_TTL_SECONDS = 7 * 24 * 60 * 60;
 const PICKUP_ADDRESS = 'Барнаул, Павловский тракт, 307к3';
 
@@ -3172,7 +3172,6 @@ export default {
             reservation: {
               id: existing.id,
               deposit: existing.deposit,
-              depositPercent: existing.depositPercent,
               status: existing.status,
               expiresAt: existing.expiresAt
             }
@@ -3181,14 +3180,13 @@ export default {
       }
 
       const id = crypto.randomUUID();
-      const deposit = Math.max(1, Math.round(info.price * RESERVATION_DEPOSIT_PERCENT / 100));
+      const deposit = RESERVATION_DEPOSIT_RUB;
       const managerChatId = env.MANAGER_CHAT_ID || managerIds(env)[0];
       const reservation = {
         id,
         productId,
         productTitle: info.title,
         price: info.price,
-        depositPercent: RESERVATION_DEPOSIT_PERCENT,
         deposit,
         user: {
           id: user.id,
@@ -3210,7 +3208,7 @@ export default {
         '',
         `Товар: ${info.title}`,
         `Цена: ${formatMoney(info.price)}`,
-        `Предоплата ${RESERVATION_DEPOSIT_PERCENT}%: ${formatMoney(deposit)}`,
+        `Предоплата: ${formatMoney(deposit)}`,
         `Покупатель: ${reservation.user.name}${reservation.user.username ? ` (@${reservation.user.username})` : ''}`,
         '',
         'Подтвердите получение предоплаты — товар снимется с продажи на 2 часа.'
@@ -3236,7 +3234,6 @@ export default {
         reservation: {
           id,
           deposit,
-          depositPercent: RESERVATION_DEPOSIT_PERCENT,
           status: 'pending'
         }
       });
