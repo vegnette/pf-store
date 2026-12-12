@@ -1081,6 +1081,24 @@ button.about-step:focus-visible { outline: 2px solid var(--accent); outline-offs
   letter-spacing: 0;
 }
 
+.btn-reserve {
+  width: 100%;
+  margin-bottom: 8px;
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  border: 1px solid rgba(255, 149, 0, 0.45);
+  background: rgba(255, 149, 0, 0.08);
+  color: var(--warning);
+  font-weight: 800;
+  font-size: 12px;
+  letter-spacing: 0.7px;
+  text-transform: uppercase;
+  cursor: pointer;
+  transition: background 0.2s, border-color 0.2s, transform 0.15s;
+}
+.btn-reserve:active { background: rgba(255, 149, 0, 0.16); border-color: var(--warning); transform: scale(0.99); }
+.btn-reserve[hidden] { display: none; }
+
 /* Окно отзывов товара */
 .reviews-modal { max-height: 88vh; max-height: 88dvh; }
 .reviews-header { padding-top: max(16px, env(safe-area-inset-top)); }

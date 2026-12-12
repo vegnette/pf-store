@@ -957,7 +957,9 @@ function openTelegramLink(url) {
 function openManagerChat(product, query = '') {
   let text;
 
-  if (product) {
+  if (query) {
+    text = String(query);
+  } else if (product) {
     const stock = Number(product.stock) || 0;
     text = stock > 0
       ? `Здравствуйте! Хочу уточнить по товару: ${product.title} — ${formatPrice(product.price)}`
@@ -972,6 +974,68 @@ function openManagerChat(product, query = '') {
   openTelegramLink(`https://t.me/${TELEGRAM_USERNAME}?text=${encodeURIComponent(text)}`);
   playSound('tap');
   triggerHaptic('selection');
+}
+
+// Бронь: заявка уходит менеджеру, предоплата — переводом, без комиссий.
+async function reserveProduct(product) {
+  const initData = ensureTelegramApp()?.initData || '';
+  if (!ORDERS_ENDPOINT || !initData) {
+    showToast('Откройте сайт через Telegram, чтобы забронировать', 'error');
+    return;
+  }
+
+  const button = document.getElementById('reserveBtn');
+  const deposit = Math.max(1, Math.round((Number(product.price) || 0) * 0.2));
+  if (button) {
+    button.disabled = true;
+    button.textContent = 'ОТПРАВЛЯЕМ…';
+  }
+
+  try {
+    const response = await fetch(ORDERS_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'reserve', productId: String(product.id), initData })
+    });
+    const data = await response.json().catch(() => ({}));
+
+    if (!response.ok) {
+      const messages = {
+        out_of_stock: 'Этого товара уже нет в наличии',
+        already_reserved: 'Бронь на этот товар уже создана',
+        product_missing: 'Товар не найден',
+        invalid_product: 'Товар не найден'
+      };
+      showToast(messages[data.error] || 'Не удалось забронировать', 'error');
+      return;
+    }
+
+    if (data.already) {
+      showToast('Бронь уже создана — менеджер подтвердит оплату', 'error');
+      return;
+    }
+
+    const amount = Number(data.reservation?.deposit) || deposit;
+    showNotification({
+      title: 'Бронь создана',
+      text: `Предоплата ${formatPrice(amount)} — менеджеру @${TELEGRAM_USERNAME}`,
+      type: 'success',
+      duration: 5200
+    });
+    playSound('success');
+    triggerHaptic('success');
+
+    setTimeout(() => {
+      openManagerChat(product, `Хочу забронировать «${product.title}». Внесу предоплату ${formatPrice(amount)}.`);
+    }, 700);
+  } catch (error) {
+    showToast('Нет связи с сервером', 'error');
+  } finally {
+    if (button) {
+      button.disabled = false;
+      button.textContent = `ЗАБРОНИРОВАТЬ · ${formatPrice(deposit)}`;
+    }
+  }
 }
 
 async function openStockNotify(product) {
@@ -3964,6 +4028,15 @@ function openProduct(id) {
   const reviewsBtn = document.getElementById('productReviewsBtn');
   if (reviewsBtn) reviewsBtn.onclick = () => openProductReviews(product);
   refreshProductReviews(product.id);
+
+  const reserveBtn = document.getElementById('reserveBtn');
+  if (reserveBtn) {
+    const stock = Number(product.stock) || 0;
+    const deposit = Math.max(1, Math.round((Number(product.price) || 0) * 0.2));
+    reserveBtn.hidden = stock <= 0;
+    reserveBtn.textContent = `ЗАБРОНИРОВАТЬ · ${formatPrice(deposit)}`;
+    reserveBtn.onclick = () => reserveProduct(product);
+  }
 
   const managerBtn = document.getElementById('askManagerBtn');
   if (managerBtn) managerBtn.onclick = () => openManagerChat(product);

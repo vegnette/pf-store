@@ -51,6 +51,12 @@ const BASE_PRICES = { 1: 1500, 2: 1800, 3: 1500, 4: 1800, 5: 4500 };
 // Товары, добавленные менеджером из мини-приложения, лежат в KV
 // отдельно от статического products.json на GitHub Pages.
 const PRODUCT_CATEGORIES = ['watches', 'headphones', 'glasses', 'accessories'];
+const PRODUCT_CATEGORY_LABELS = {
+  watches: 'часы',
+  headphones: 'наушники',
+  glasses: 'очки',
+  accessories: 'аксессуары'
+};
 const GIFT_LABELS = { case: 'Чехол', cable: 'Провод', strap: 'Ремешок' };
 
 // Базовые товары из products.json. Нужны боту, чтобы предложить менеджеру
@@ -61,6 +67,14 @@ const BASE_PRODUCT_TITLES = {
   3: 'AirPods 4 (ANC)',
   4: 'AirPods Pro 2',
   5: 'Ray-Ban с камерой 4K'
+};
+
+const BASE_PRODUCT_CATEGORIES = {
+  1: 'watches',
+  2: 'headphones',
+  3: 'headphones',
+  4: 'headphones',
+  5: 'glasses'
 };
 
 // Черновик отзыва живёт сутки: менеджер успевает выбрать товар.
@@ -82,6 +96,29 @@ const MAX_REVIEW_RATING = 5;
 const CART_REMINDER_AFTER_MS = 60 * 60 * 1000;
 const CART_REMINDER_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 const CART_TTL_SECONDS = 7 * 24 * 60 * 60;
+
+// Бронь: предоплата 20% переводом менеджеру, держим 2 часа.
+const RESERVATION_TTL_MS = 2 * 60 * 60 * 1000;
+const RESERVATION_DEPOSIT_PERCENT = 20;
+const RESERVATION_TTL_SECONDS = 7 * 24 * 60 * 60;
+const PICKUP_ADDRESS = 'Барнаул, Павловский тракт, 307к3';
+
+// Рассылка по сегментам: батчами через бесплатный Bot API.
+const BROADCAST_BATCH_SIZE = 20;
+const BROADCAST_TTL_SECONDS = 7 * 24 * 60 * 60;
+const BROADCAST_DRAFT_TTL_SECONDS = 60 * 60;
+const BROADCAST_SEGMENTS = [
+  { key: 'all', label: 'Все пользователи' },
+  { key: 'buyers', label: 'Покупатели' },
+  { key: 'inactive30', label: 'Спящие 30+ дней' },
+  { key: 'favorites', label: 'С избранным' },
+  { key: 'cart', label: 'С корзиной' },
+  { key: 'watch', label: 'Ждут поступления' },
+  { key: 'cat:headphones', label: 'Покупали наушники' },
+  { key: 'cat:watches', label: 'Покупали часы' },
+  { key: 'cat:glasses', label: 'Покупали очки' },
+  { key: 'cat:accessories', label: 'Покупали аксессуары' }
+];
 
 // Защита от спама: один новый заказ на покупателя за 90 секунд.
 const NEW_ORDER_COOLDOWN_MS = 90 * 1000;
@@ -316,6 +353,24 @@ async function sendTelegramAny(env, chatId, text, replyMarkup) {
     if (await sendTelegram(env, token, chatId, text, replyMarkup)) return token;
   }
   return '';
+}
+
+// Как sendTelegram, но с id сообщения — чтобы потом обновлять бронь.
+async function sendTelegramResult(env, chatId, text, replyMarkup) {
+  if (!chatId) return { ok: false, messageId: null };
+
+  for (const token of botTokenList(env)) {
+    const result = await telegramMethod(env, token, 'sendMessage', {
+      chat_id: chatId,
+      text,
+      disable_web_page_preview: true,
+      ...(replyMarkup ? { reply_markup: replyMarkup } : {})
+    });
+
+    if (result) return { ok: true, messageId: result.message_id || null, token };
+  }
+
+  return { ok: false, messageId: null, token: '' };
 }
 
 async function answerCallbackAny(env, callbackId, text, showAlert = false) {
@@ -1201,6 +1256,18 @@ function cartKey(userId) {
   return `cart:${userId}`;
 }
 
+function reservationKey(id) {
+  return `reserve:${id}`;
+}
+
+function broadcastKey(id) {
+  return `broadcast:${id}`;
+}
+
+function broadcastDraftKey(userId) {
+  return `broadcastdraft:${userId}`;
+}
+
 // Пишем уведомление о снижении цены тем, у кого товар в избранном.
 async function notifyFavoriters(env, productId, title, previousPrice, nextPrice) {
   if (!Number.isFinite(Number(previousPrice)) || Number(previousPrice) <= Number(nextPrice)) return 0;
@@ -1287,13 +1354,21 @@ async function buildProductCatalogMap(env) {
 
   Object.entries(BASE_PRODUCT_TITLES).forEach(([id, title]) => {
     const price = Number(overrides[id]?.price) || Number(BASE_PRICES[id]) || 0;
-    map.set(String(id), { title: String(overrides[id]?.title || title), price });
+    map.set(String(id), {
+      title: String(overrides[id]?.title || title),
+      price,
+      category: BASE_PRODUCT_CATEGORIES[id] || ''
+    });
   });
 
   custom.forEach(product => {
     const id = String(product.id);
     const price = Number(overrides[id]?.price) || Number(product.price) || 0;
-    map.set(id, { title: String(overrides[id]?.title || product.title || 'Товар'), price });
+    map.set(id, {
+      title: String(overrides[id]?.title || product.title || 'Товар'),
+      price,
+      category: String(product.category || '')
+    });
   });
 
   return map;
@@ -1369,6 +1444,213 @@ async function sendCartReminders(env) {
   }
 
   return sent;
+}
+
+// --- БРОНИ И РАССЫЛКИ ---
+
+function formatBarnaulTime(value) {
+  const shifted = new Date(Number(value) + 7 * 60 * 60 * 1000);
+  return [
+    String(shifted.getUTCHours()).padStart(2, '0'),
+    String(shifted.getUTCMinutes()).padStart(2, '0')
+  ].join(':');
+}
+
+async function adjustStock(env, productId, delta) {
+  const key = stockKey(productId);
+  const raw = await env.ORDERS_KV.get(key);
+  if (raw === null) return null;
+
+  const next = Math.max(0, Math.min(999, (Number(raw) || 0) + delta));
+  await env.ORDERS_KV.put(key, String(next));
+  return next;
+}
+
+// Снимаем просроченные брони и возвращаем товар в наличие.
+async function releaseExpiredReservations(env) {
+  const list = await env.ORDERS_KV.list({ prefix: 'reserve:' });
+  if (!list.keys.length) return 0;
+
+  const now = Date.now();
+  let released = 0;
+
+  for (const key of list.keys) {
+    const reservation = await env.ORDERS_KV.get(key.name, 'json');
+    if (!reservation || reservation.status !== 'active') continue;
+
+    const expiresAt = new Date(reservation.expiresAt || 0).getTime();
+    if (!Number.isFinite(expiresAt) || expiresAt > now) continue;
+
+    await adjustStock(env, reservation.productId, 1);
+    reservation.status = 'expired';
+    await env.ORDERS_KV.put(key.name, JSON.stringify(reservation), {
+      expirationTtl: RESERVATION_TTL_SECONDS
+    });
+
+    await sendTelegramAny(
+      env,
+      reservation.user?.id,
+      `⌛ Бронь на «${reservation.productTitle}» истекла в ${formatBarnaulTime(expiresAt)}. Предоплату вернёт менеджер.`
+    );
+
+    if (reservation.managerChatId) {
+      await sendTelegramAny(
+        env,
+        reservation.managerChatId,
+        `⌛ Бронь истекла: ${reservation.productTitle} — ${reservation.user?.name || 'клиент'}. Товар снова в наличии.`
+      );
+    }
+
+    released += 1;
+  }
+
+  return released;
+}
+
+function segmentLabel(key) {
+  const found = BROADCAST_SEGMENTS.find(segment => segment.key === key);
+  if (found) return found.label;
+  if (String(key).startsWith('cat:')) return `Покупали ${PRODUCT_CATEGORY_LABELS[String(key).slice(4)] || 'категорию'}`;
+  return String(key);
+}
+
+async function buildBroadcastAudience(env, segment) {
+  const managers = new Set(managerIds(env));
+  const ids = [];
+  const add = value => {
+    const id = String(value || '').trim();
+    if (/^\d{1,20}$/.test(id) && !managers.has(id) && !ids.includes(id)) ids.push(id);
+  };
+
+  if (segment === 'all') {
+    (await listBroadcastUserIds(env)).forEach(add);
+    return ids;
+  }
+
+  if (segment === 'favorites') {
+    (await env.ORDERS_KV.list({ prefix: 'fav:' })).keys.forEach(key => add(key.name.slice(4)));
+    return ids;
+  }
+
+  if (segment === 'cart') {
+    (await env.ORDERS_KV.list({ prefix: 'cart:' })).keys.forEach(key => add(key.name.slice(5)));
+    return ids;
+  }
+
+  if (segment === 'watch') {
+    (await env.ORDERS_KV.list({ prefix: 'watch:' })).keys.forEach(key => add(key.name.split(':').pop()));
+    return ids;
+  }
+
+  const orders = (await listOrders(env)).filter(order => !isTestOrder(order) && order.user?.id);
+  const category = segment.startsWith('cat:') ? segment.slice(4) : '';
+  const catalog = category ? await buildProductCatalogMap(env) : null;
+
+  const lastOrderByUser = new Map();
+  orders.forEach(order => {
+    const id = String(order.user.id);
+    const at = new Date(order.createdAt || order.updatedAt || 0).getTime();
+    if (!lastOrderByUser.has(id) || at > lastOrderByUser.get(id)) lastOrderByUser.set(id, at);
+  });
+
+  orders.forEach(order => {
+    const userId = String(order.user.id);
+    let matches = false;
+
+    if (segment === 'buyers') {
+      matches = true;
+    } else if (segment === 'inactive30') {
+      const last = lastOrderByUser.get(userId) || 0;
+      matches = Date.now() - last > 30 * 24 * 60 * 60 * 1000;
+    } else if (category) {
+      matches = (order.items || []).some(item => {
+        const itemCategory = String(item.category || '') || catalog?.get(String(item.id))?.category || '';
+        return itemCategory === category;
+      });
+    }
+
+    if (matches) add(userId);
+  });
+
+  return ids;
+}
+
+async function processBroadcastJob(env, jobId) {
+  const key = broadcastKey(jobId);
+  const job = await env.ORDERS_KV.get(key, 'json');
+  if (!job || !Array.isArray(job.userIds) || !job.userIds.length) return null;
+
+  const start = Number(job.index) || 0;
+  const batch = job.userIds.slice(start, start + BROADCAST_BATCH_SIZE);
+  if (!batch.length) {
+    await env.ORDERS_KV.delete(key);
+    return job;
+  }
+
+  const token = env.BOT_TOKEN_MAIN || env.BOT_TOKEN;
+  const keyboard = {
+    inline_keyboard: [[{ text: 'Открыть магазин', web_app: { url: STORE_URL } }]]
+  };
+
+  let sent = 0;
+  let failed = 0;
+
+  await Promise.all(batch.map(async userId => {
+    if (await sendTelegram(env, token, userId, job.text, keyboard)) sent += 1;
+    else failed += 1;
+  }));
+
+  job.index = start + batch.length;
+  job.sent = (Number(job.sent) || 0) + sent;
+  job.failed = (Number(job.failed) || 0) + failed;
+
+  if (job.index >= job.userIds.length) {
+    await env.ORDERS_KV.delete(key);
+    await sendTelegramAny(
+      env,
+      job.managerId,
+      `📣 Рассылка завершена.\nСегмент: ${segmentLabel(job.segment)}\nОтправлено: ${job.sent}\nОшибок: ${job.failed}`
+    );
+  } else {
+    await env.ORDERS_KV.put(key, JSON.stringify(job), {
+      expirationTtl: BROADCAST_TTL_SECONDS
+    });
+  }
+
+  return job;
+}
+
+async function processBroadcasts(env) {
+  const list = await env.ORDERS_KV.list({ prefix: 'broadcast:' });
+  for (const key of list.keys) {
+    await processBroadcastJob(env, key.name.slice('broadcast:'.length));
+  }
+}
+
+async function reservationsReply(env) {
+  const list = await env.ORDERS_KV.list({ prefix: 'reserve:' });
+  const active = [];
+
+  for (const key of list.keys) {
+    const reservation = await env.ORDERS_KV.get(key.name, 'json');
+    if (!reservation || !['pending', 'active'].includes(reservation.status)) continue;
+    active.push(reservation);
+  }
+
+  if (!active.length) return '🔒 Активных броней нет.';
+
+  active.sort((a, b) => new Date(a.createdAt || 0) - new Date(b.createdAt || 0));
+  const lines = ['🔒 Брони'];
+
+  active.slice(0, 15).forEach(reservation => {
+    const status = reservation.status === 'active'
+      ? `до ${formatBarnaulTime(reservation.expiresAt)}`
+      : 'ждёт предоплату';
+    lines.push(`• ${reservation.productTitle} — ${reservation.user?.name || 'клиент'}, ${status}, депозит ${formatMoney(reservation.deposit)}`);
+  });
+
+  if (active.length > 15) lines.push(`…и ещё ${active.length - 15}`);
+  return lines.join('\n');
 }
 
 // Постоянная база пользователей бота для рассылки о новых товарах.
@@ -2132,6 +2414,210 @@ async function handleReviewNumberReply(env, message, sender, index) {
   return true;
 }
 
+async function handleReservationAction(env, query, reservationId, action) {
+  const from = query.from || {};
+
+  if (!isManager(from, env)) {
+    await answerCallbackAny(env, query.id, 'Нет прав менеджера', true);
+    return;
+  }
+
+  const key = reservationKey(reservationId);
+  const reservation = await env.ORDERS_KV.get(key, 'json');
+  if (!reservation) {
+    await answerCallbackAny(env, query.id, 'Бронь не найдена', true);
+    return;
+  }
+
+  const managerChatId = reservation.managerChatId || query.message?.chat?.id;
+  const managerMessageId = reservation.managerMessageId || query.message?.message_id;
+
+  if (action === 'confirm') {
+    if (reservation.status !== 'pending') {
+      await answerCallbackAny(env, query.id, 'Эта бронь уже обработана', true);
+      return;
+    }
+
+    const stockRaw = await env.ORDERS_KV.get(stockKey(reservation.productId));
+    if (Number(stockRaw) <= 0) {
+      await answerCallbackAny(env, query.id, 'Товар уже распродан', true);
+      return;
+    }
+
+    await adjustStock(env, reservation.productId, -1);
+    reservation.status = 'active';
+    reservation.confirmedAt = new Date().toISOString();
+    reservation.expiresAt = new Date(Date.now() + RESERVATION_TTL_MS).toISOString();
+
+    await env.ORDERS_KV.put(key, JSON.stringify(reservation), {
+      expirationTtl: RESERVATION_TTL_SECONDS
+    });
+    await answerCallbackAny(env, query.id, 'Оплата принята, бронь активна');
+
+    await editTelegramMessageAny(
+      env,
+      managerChatId,
+      managerMessageId,
+      [
+        '✅ Бронь активна',
+        reservation.productTitle,
+        `Покупатель: ${reservation.user?.name || 'клиент'}`,
+        `До: ${formatBarnaulTime(reservation.expiresAt)}`,
+        `Депозит: ${formatMoney(reservation.deposit)}`
+      ].join('\n'),
+      {
+        inline_keyboard: [
+          [{ text: '✅ Выдано', callback_data: `res:${reservation.id}:complete` }],
+          [{ text: '✖ Отменить', callback_data: `res:${reservation.id}:cancel` }]
+        ]
+      }
+    );
+
+    await sendTelegramAny(
+      env,
+      reservation.user?.id,
+      [
+        `✅ Предоплата получена. «${reservation.productTitle}» забронирован до ${formatBarnaulTime(reservation.expiresAt)}.`,
+        `Забрать: ${PICKUP_ADDRESS}.`,
+        'Если не успеваете — напишите менеджеру, предоплату вернём.'
+      ].join('\n'),
+      { inline_keyboard: [[{ text: 'Написать менеджеру', url: `https://t.me/${MANAGER_USERNAME}` }]] }
+    );
+
+    return;
+  }
+
+  if (action === 'cancel') {
+    if (!['pending', 'active'].includes(reservation.status)) {
+      await answerCallbackAny(env, query.id, 'Эта бронь уже обработана', true);
+      return;
+    }
+
+    if (reservation.status === 'active') {
+      await adjustStock(env, reservation.productId, 1);
+    }
+
+    reservation.status = 'canceled';
+    reservation.canceledAt = new Date().toISOString();
+    await env.ORDERS_KV.put(key, JSON.stringify(reservation), {
+      expirationTtl: RESERVATION_TTL_SECONDS
+    });
+
+    await answerCallbackAny(env, query.id, 'Бронь отменена');
+    await editTelegramMessageAny(
+      env,
+      managerChatId,
+      managerMessageId,
+      `❌ Бронь отменена\n${reservation.productTitle}\nПокупатель: ${reservation.user?.name || 'клиент'}`,
+      { inline_keyboard: [] }
+    );
+    await sendTelegramAny(
+      env,
+      reservation.user?.id,
+      `❌ Бронь на «${reservation.productTitle}» отменена. Предоплату вернёт менеджер.`
+    );
+    return;
+  }
+
+  if (action === 'complete') {
+    if (reservation.status !== 'active') {
+      await answerCallbackAny(env, query.id, 'Бронь не активна', true);
+      return;
+    }
+
+    reservation.status = 'completed';
+    reservation.completedAt = new Date().toISOString();
+    await env.ORDERS_KV.put(key, JSON.stringify(reservation), {
+      expirationTtl: RESERVATION_TTL_SECONDS
+    });
+
+    await answerCallbackAny(env, query.id, 'Товар выдан');
+    await editTelegramMessageAny(
+      env,
+      managerChatId,
+      managerMessageId,
+      `✅ Товар выдан\n${reservation.productTitle}\nПокупатель: ${reservation.user?.name || 'клиент'}`,
+      { inline_keyboard: [] }
+    );
+    await sendTelegramAny(
+      env,
+      reservation.user?.id,
+      `✅ ${reservation.productTitle} выдан. Спасибо за покупку! Гарантия 14 дней.`
+    );
+  }
+}
+
+async function handleBroadcastSegment(env, query, segment) {
+  const from = query.from || {};
+
+  if (!isManager(from, env)) {
+    await answerCallbackAny(env, query.id, 'Нет прав менеджера', true);
+    return;
+  }
+
+  const userIds = await buildBroadcastAudience(env, segment);
+  if (!userIds.length) {
+    await answerCallbackAny(env, query.id, 'В сегменте нет получателей', true);
+    return;
+  }
+
+  await env.ORDERS_KV.put(
+    broadcastDraftKey(from.id),
+    JSON.stringify({ segment, userIds, createdAt: new Date().toISOString() }),
+    { expirationTtl: BROADCAST_DRAFT_TTL_SECONDS }
+  );
+
+  await answerCallbackAny(env, query.id, `Получателей: ${userIds.length}`);
+  await sendTelegramAny(
+    env,
+    query.message?.chat?.id || from.id,
+    [
+      `📣 Рассылка: ${segmentLabel(segment)}`,
+      `Получателей: ${userIds.length}`,
+      '',
+      'Отправьте текст сообщения одним сообщением. Для отмены — /cancel.'
+    ].join('\n')
+  );
+}
+
+async function startBroadcast(env, message, sender, draft, text) {
+  const clean = String(text || '').trim().slice(0, 3500);
+  if (!clean) return false;
+
+  const userIds = Array.isArray(draft.userIds)
+    ? draft.userIds.map(String).filter(id => /^\d{1,20}$/.test(id))
+    : [];
+
+  if (!userIds.length) {
+    await env.ORDERS_KV.delete(broadcastDraftKey(sender.id));
+    await sendTelegramAny(env, message.chat.id, 'В сегменте нет получателей.');
+    return true;
+  }
+
+  const id = crypto.randomUUID();
+  await env.ORDERS_KV.put(broadcastKey(id), JSON.stringify({
+    id,
+    text: clean,
+    userIds,
+    index: 0,
+    sent: 0,
+    failed: 0,
+    segment: draft.segment,
+    managerId: sender.id,
+    createdAt: new Date().toISOString()
+  }), { expirationTtl: BROADCAST_TTL_SECONDS });
+
+  await env.ORDERS_KV.delete(broadcastDraftKey(sender.id));
+  await sendTelegramAny(
+    env,
+    message.chat.id,
+    `📣 Рассылка запущена: ${userIds.length} получателей. Отчёт придёт после завершения.`
+  );
+
+  await processBroadcastJob(env, id);
+  return true;
+}
+
 async function handleCallbackQuery(env, query) {
   const token = managerToken(env);
   const from = query.from || {};
@@ -2143,6 +2629,16 @@ async function handleCallbackQuery(env, query) {
 
   if (prefix === 'rrate') {
     await handleReviewRating(env, query, parts[1] || '', parts[2] || '', parts[3] || '');
+    return;
+  }
+
+  if (prefix === 'res') {
+    await handleReservationAction(env, query, parts[1] || '', parts[2] || '');
+    return;
+  }
+
+  if (prefix === 'seg') {
+    await handleBroadcastSegment(env, query, parts.slice(1).join(':'));
     return;
   }
 
@@ -2249,6 +2745,16 @@ async function handleTelegramUpdate(env, update) {
     return;
   }
 
+  // Рассылка: после выбора сегмента менеджер отправляет текст сообщения.
+  // Числа не перехватываем — они нужны для выбора товара/оценки в отзывах.
+  if (isManager(sender, env) && text && !text.startsWith('/') && !/^\d{1,2}$/.test(text)) {
+    const broadcastDraft = await env.ORDERS_KV.get(broadcastDraftKey(sender.id), 'json');
+    if (broadcastDraft) {
+      const handled = await startBroadcast(env, message, sender, broadcastDraft, text);
+      if (handled) return;
+    }
+  }
+
   // Если кнопки не нажимаются, менеджер может ответить номером товара.
   if (isManager(sender, env) && /^\d{1,2}$/.test(text)) {
     const handledProduct = await handleReviewNumberReply(env, message, sender, Number(text));
@@ -2310,6 +2816,22 @@ async function handleTelegramUpdate(env, update) {
   } else if (command === 'top' && isManager(sender, env)) {
     const days = Math.min(30, Math.max(1, Math.round(Number(String(text).split(/\s+/)[1]) || 7)));
     reply = await topProductsReply(env, days);
+  } else if ((command === 'send' || command === 'broadcast') && isManager(sender, env)) {
+    const rows = [];
+    for (let index = 0; index < BROADCAST_SEGMENTS.length; index += 2) {
+      rows.push(BROADCAST_SEGMENTS.slice(index, index + 2).map(segment => ({
+        text: segment.label,
+        callback_data: `seg:${segment.key}`
+      })));
+    }
+
+    reply = '📣 Кому отправить сообщение? Выберите сегмент:';
+    keyboard = { inline_keyboard: rows };
+  } else if (command === 'reserves' && isManager(sender, env)) {
+    reply = await reservationsReply(env);
+  } else if (command === 'cancel' && isManager(sender, env)) {
+    await env.ORDERS_KV.delete(broadcastDraftKey(sender.id));
+    reply = 'Черновик рассылки отменён.';
   } else {
     const helpLines = [
       'Помогу с заказом:',
@@ -2322,7 +2844,7 @@ async function handleTelegramUpdate(env, update) {
     if (isManager(sender, env)) {
       helpLines.push(
         '',
-        'Менеджеру: /stats — воронка за сегодня и 7 дней, /top — топ товаров. Чтобы добавить отзыв, перешлите боту сообщение клиента — бот покажет автора и предложит выбрать товар.'
+        'Менеджеру: /stats — воронка, /top — топ товаров, /send — рассылка по сегменту, /reserves — брони. Чтобы добавить отзыв, перешлите боту сообщение клиента.'
       );
     }
 
@@ -2619,6 +3141,105 @@ export default {
       );
 
       return json({ ok: true, count: items.length });
+    }
+
+    // Бронь товара: предоплата переводом менеджеру, без платёжных шлюзов.
+    if (body.type === 'reserve') {
+      const productId = String(body.productId || '').trim();
+      if (!/^\d{1,12}$/.test(productId)) return json({ error: 'invalid_product' }, 400);
+
+      const catalog = await buildProductCatalogMap(env);
+      const info = catalog.get(productId);
+      if (!info?.price) return json({ error: 'product_missing' }, 404);
+
+      const stockRaw = await env.ORDERS_KV.get(stockKey(productId));
+      const stock = Number(stockRaw);
+      if (!Number.isFinite(stock) || stock <= 0) return json({ error: 'out_of_stock' }, 409);
+
+      // Одна активная бронь на товар у покупателя — чтобы не плодить заявки.
+      const list = await env.ORDERS_KV.list({ prefix: 'reserve:' });
+      for (const key of list.keys) {
+        const existing = await env.ORDERS_KV.get(key.name, 'json');
+        if (
+          existing
+          && ['pending', 'active'].includes(existing.status)
+          && String(existing.user?.id) === String(user.id)
+          && String(existing.productId) === productId
+        ) {
+          return json({
+            ok: true,
+            already: true,
+            reservation: {
+              id: existing.id,
+              deposit: existing.deposit,
+              depositPercent: existing.depositPercent,
+              status: existing.status,
+              expiresAt: existing.expiresAt
+            }
+          });
+        }
+      }
+
+      const id = crypto.randomUUID();
+      const deposit = Math.max(1, Math.round(info.price * RESERVATION_DEPOSIT_PERCENT / 100));
+      const managerChatId = env.MANAGER_CHAT_ID || managerIds(env)[0];
+      const reservation = {
+        id,
+        productId,
+        productTitle: info.title,
+        price: info.price,
+        depositPercent: RESERVATION_DEPOSIT_PERCENT,
+        deposit,
+        user: {
+          id: user.id,
+          name: [user.first_name, user.last_name].filter(Boolean).join(' ') || user.username || 'Клиент',
+          username: user.username || ''
+        },
+        status: 'pending',
+        createdAt: new Date().toISOString(),
+        expiresAt: null,
+        managerChatId
+      };
+
+      await env.ORDERS_KV.put(reservationKey(id), JSON.stringify(reservation), {
+        expirationTtl: RESERVATION_TTL_SECONDS
+      });
+
+      const text = [
+        '🔒 Заявка на бронь',
+        '',
+        `Товар: ${info.title}`,
+        `Цена: ${formatMoney(info.price)}`,
+        `Предоплата ${RESERVATION_DEPOSIT_PERCENT}%: ${formatMoney(deposit)}`,
+        `Покупатель: ${reservation.user.name}${reservation.user.username ? ` (@${reservation.user.username})` : ''}`,
+        '',
+        'Подтвердите получение предоплаты — товар снимется с продажи на 2 часа.'
+      ].join('\n');
+
+      const keyboard = {
+        inline_keyboard: [
+          [{ text: '✅ Оплата получена', callback_data: `res:${id}:confirm` }],
+          [{ text: '✖ Отменить', callback_data: `res:${id}:cancel` }]
+        ]
+      };
+
+      const sent = await sendTelegramResult(env, managerChatId, text, keyboard);
+      if (sent.messageId) {
+        reservation.managerMessageId = sent.messageId;
+        await env.ORDERS_KV.put(reservationKey(id), JSON.stringify(reservation), {
+          expirationTtl: RESERVATION_TTL_SECONDS
+        });
+      }
+
+      return json({
+        ok: true,
+        reservation: {
+          id,
+          deposit,
+          depositPercent: RESERVATION_DEPOSIT_PERCENT,
+          status: 'pending'
+        }
+      });
     }
 
     // Карточка клиента: избранное и переписка (только менеджер).
@@ -3117,9 +3738,14 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
-    // Вебхуки и корзины проверяем почасово, отчёт — только по утреннему крону.
+    // Вебхуки, брони и рассылки — каждые 2 минуты; корзины — раз в час.
     ctx.waitUntil(ensureTelegramWebhooks(env, WORKER_URL).catch(() => {}));
-    ctx.waitUntil(sendCartReminders(env).catch(() => {}));
+    ctx.waitUntil(releaseExpiredReservations(env).catch(() => {}));
+    ctx.waitUntil(processBroadcasts(env).catch(() => {}));
+
+    if (event.cron === '0 * * * *' || event.cron === '0 14 * * *') {
+      ctx.waitUntil(sendCartReminders(env).catch(() => {}));
+    }
 
     if (event.cron === '0 14 * * *') {
       ctx.waitUntil(sendDailyReport(env));
