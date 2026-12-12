@@ -75,6 +75,13 @@ const MAX_CHUNKED_VIDEO_BYTES = 120 * 1024 * 1024;
 const MAX_VIDEO_CHUNK_BYTES = 8 * 1024 * 1024;
 const MAX_VIDEO_CHUNKS = 40;
 const MAX_VIDEO_POSTER_BYTES = 300 * 1024;
+const MAX_REVIEW_PHOTO_BYTES = 5 * 1024 * 1024;
+const MAX_REVIEW_RATING = 5;
+
+// Напоминание о корзине: не раньше часа и не чаще раза в сутки.
+const CART_REMINDER_AFTER_MS = 60 * 60 * 1000;
+const CART_REMINDER_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+const CART_TTL_SECONDS = 7 * 24 * 60 * 60;
 
 // Защита от спама: один новый заказ на покупателя за 90 секунд.
 const NEW_ORDER_COOLDOWN_MS = 90 * 1000;
@@ -727,6 +734,10 @@ function reviewDraftKey(userId) {
   return `reviewdraft:${userId}`;
 }
 
+function reviewRateKey(userId) {
+  return `reviewrate:${userId}`;
+}
+
 async function listProductReviews(env, productId) {
   const list = await env.ORDERS_KV.list({ prefix: `review:${productId}:` });
   const reviews = await Promise.all(list.keys.map(async key => {
@@ -855,6 +866,8 @@ function publicReview(review) {
     text: review.text,
     at: review.at,
     verified: Boolean(review.verified),
+    rating: Math.max(0, Math.min(MAX_REVIEW_RATING, Math.round(Number(review.rating) || 0))),
+    photo: /^https:\/\/[^ ]+\/media\/[0-9a-f-]{36}$/i.test(String(review.photo || '')) ? review.photo : '',
     author: {
       name: review.author?.name || 'Клиент',
       username: review.author?.username || ''
@@ -864,6 +877,42 @@ function publicReview(review) {
       link: review.source?.link || ''
     }
   };
+}
+
+function reviewStars(rating) {
+  const value = Math.max(0, Math.min(MAX_REVIEW_RATING, Math.round(Number(rating) || 0)));
+  return `${'★'.repeat(value)}${'☆'.repeat(MAX_REVIEW_RATING - value)}`;
+}
+
+// Скачиваем фото из пересланного сообщения через Bot API.
+// Пробуем оба бота: сообщение могло прийти через любой.
+async function downloadTelegramPhoto(env, fileId) {
+  if (!fileId) return null;
+
+  for (const token of botTokenList(env)) {
+    try {
+      const info = await (await fetch(
+        `https://api.telegram.org/bot${token}/getFile?file_id=${encodeURIComponent(fileId)}`
+      )).json();
+      const filePath = info?.result?.file_path;
+      if (!filePath) continue;
+
+      const response = await fetch(`https://api.telegram.org/file/bot${token}/${filePath}`);
+      if (!response.ok) continue;
+
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (!bytes.length || bytes.length > MAX_REVIEW_PHOTO_BYTES) continue;
+
+      const contentType = detectImageMime(bytes);
+      if (!contentType) continue;
+
+      return { bytes, contentType };
+    } catch (error) {
+      // пробуем следующего бота
+    }
+  }
+
+  return null;
 }
 
 function reviewAuthorLabel(author) {
@@ -1148,6 +1197,10 @@ function messagesKey(userId) {
   return `msgs:${userId}`;
 }
 
+function cartKey(userId) {
+  return `cart:${userId}`;
+}
+
 // Пишем уведомление о снижении цены тем, у кого товар в избранном.
 async function notifyFavoriters(env, productId, title, previousPrice, nextPrice) {
   if (!Number.isFinite(Number(previousPrice)) || Number(previousPrice) <= Number(nextPrice)) return 0;
@@ -1221,6 +1274,98 @@ async function notifyWatchers(env, productId, title, price) {
     const watcher = await env.ORDERS_KV.get(key.name, 'json');
     if (watcher?.id && await sendTelegram(env, token, watcher.id, text)) sent += 1;
     await env.ORDERS_KV.delete(key.name);
+  }
+
+  return sent;
+}
+
+// Названия и цены всех видимых товаров — для напоминаний о корзине.
+async function buildProductCatalogMap(env) {
+  const overrides = await getProductOverrides(env);
+  const custom = await getCustomProducts(env);
+  const map = new Map();
+
+  Object.entries(BASE_PRODUCT_TITLES).forEach(([id, title]) => {
+    const price = Number(overrides[id]?.price) || Number(BASE_PRICES[id]) || 0;
+    map.set(String(id), { title: String(overrides[id]?.title || title), price });
+  });
+
+  custom.forEach(product => {
+    const id = String(product.id);
+    const price = Number(overrides[id]?.price) || Number(product.price) || 0;
+    map.set(id, { title: String(overrides[id]?.title || product.title || 'Товар'), price });
+  });
+
+  return map;
+}
+
+// Раз в час: напоминаем о корзинах, которые ждут больше часа.
+async function sendCartReminders(env) {
+  const list = await env.ORDERS_KV.list({ prefix: 'cart:' });
+  if (!list.keys.length) return 0;
+
+  const now = Date.now();
+  const managers = managerIds(env);
+  const catalog = await buildProductCatalogMap(env);
+  const token = env.BOT_TOKEN_MAIN || env.BOT_TOKEN;
+  let sent = 0;
+
+  for (const key of list.keys) {
+    const userId = key.name.slice(5);
+    if (!userId || managers.includes(String(userId))) continue;
+
+    const cart = await env.ORDERS_KV.get(key.name, 'json');
+    const items = Array.isArray(cart?.items) ? cart.items : [];
+
+    if (!items.length) {
+      await env.ORDERS_KV.delete(key.name);
+      continue;
+    }
+
+    const at = new Date(cart.at || 0).getTime();
+    if (!Number.isFinite(at) || now - at < CART_REMINDER_AFTER_MS) continue;
+
+    const notifiedAt = cart.notifiedAt ? new Date(cart.notifiedAt).getTime() : 0;
+    if (notifiedAt && now - notifiedAt < CART_REMINDER_COOLDOWN_MS) continue;
+
+    const lines = ['🛒 Корзина ждёт вас в PF Store', ''];
+    let total = 0;
+    let count = 0;
+
+    for (const item of items.slice(0, 5)) {
+      const info = catalog.get(String(item.id));
+      const qty = Math.max(1, Math.min(99, Math.round(Number(item.qty) || 1)));
+      if (!info || !info.price) continue;
+
+      total += info.price * qty;
+      count += qty;
+      lines.push(`• ${info.title} × ${qty} — ${formatMoney(info.price * qty)}`);
+    }
+
+    if (!count) {
+      await env.ORDERS_KV.delete(key.name);
+      continue;
+    }
+
+    if (items.length > 5) lines.push(`…и ещё ${items.length - 5} поз.`);
+    lines.push('', `Итого: ${formatMoney(total)}`);
+    lines.push('Оформите заказ, пока товар не разобрали.');
+
+    const ok = await sendTelegram(env, token, userId, lines.join('\n'), {
+      inline_keyboard: [[{
+        text: 'Вернуться в корзину',
+        web_app: { url: `${STORE_URL}?view=cart` }
+      }]]
+    });
+
+    // Помечаем попытку даже при ошибке, чтобы не писать каждый час.
+    await env.ORDERS_KV.put(
+      key.name,
+      JSON.stringify({ ...cart, notifiedAt: new Date().toISOString() }),
+      { expirationTtl: CART_TTL_SECONDS }
+    );
+
+    if (ok) sent += 1;
   }
 
   return sent;
@@ -1697,16 +1842,101 @@ async function savePendingReview(env, reviewId, productId) {
     source: pending.source || {},
     addedBy: pending.addedBy || {},
     at: new Date().toISOString(),
-    verified: true
+    verified: true,
+    rating: 0
   };
+
+  // Если клиент приложил фото — сохраняем его рядом с отзывом.
+  if (pending.photoFileId) {
+    const photo = await downloadTelegramPhoto(env, pending.photoFileId);
+    if (photo) {
+      const mediaId = crypto.randomUUID();
+      await env.ORDERS_KV.put(mediaKey(mediaId), photo.bytes, {
+        metadata: { contentType: photo.contentType }
+      });
+      review.photo = `${WORKER_URL}/media/${mediaId}`;
+    }
+  }
 
   await env.ORDERS_KV.put(reviewKey(review.productId, review.id), JSON.stringify(review));
   await env.ORDERS_KV.delete(pendingReviewKey(reviewId));
 
   const managerId = pending.addedBy?.id;
-  if (managerId) await env.ORDERS_KV.delete(reviewDraftKey(managerId));
+  if (managerId) {
+    await env.ORDERS_KV.delete(reviewDraftKey(managerId));
+    await env.ORDERS_KV.put(
+      reviewRateKey(managerId),
+      JSON.stringify({ reviewId: review.id, productId: review.productId }),
+      { expirationTtl: PENDING_REVIEW_TTL_SECONDS }
+    );
+  }
 
   return { ok: true, review, product };
+}
+
+async function setReviewRating(env, reviewId, productId, value) {
+  const rating = Math.max(0, Math.min(MAX_REVIEW_RATING, Math.round(Number(value) || 0)));
+  const review = await env.ORDERS_KV.get(reviewKey(productId, reviewId), 'json');
+  if (!review) return { error: 'not_found' };
+
+  review.rating = rating;
+  await env.ORDERS_KV.put(reviewKey(productId, reviewId), JSON.stringify(review));
+  return { ok: true, review, rating };
+}
+
+async function handleReviewRating(env, query, reviewId, productId, value) {
+  const from = query.from || {};
+
+  if (!isManager(from, env)) {
+    await answerCallbackAny(env, query.id, 'Нет прав менеджера', true);
+    return;
+  }
+
+  const result = await setReviewRating(env, reviewId, productId, value);
+  if (!result.ok) {
+    await answerCallbackAny(env, query.id, 'Отзыв не найден', true);
+    return;
+  }
+
+  await env.ORDERS_KV.delete(reviewRateKey(from.id));
+  await answerCallbackAny(env, query.id, `Оценка: ${result.rating}/${MAX_REVIEW_RATING}`);
+
+  const choices = await reviewProductChoices(env);
+  const product = choices.find(item => String(item.id) === String(productId));
+  const title = product?.title || `Товар ${productId}`;
+
+  await editTelegramMessageAny(
+    env,
+    query.message?.chat?.id,
+    query.message?.message_id,
+    [
+      `✅ Отзыв к товару «${title}» сохранён.`,
+      `Оценка клиента: ${reviewStars(result.rating)} (${result.rating}/${MAX_REVIEW_RATING})`
+    ].join('\n'),
+    { inline_keyboard: [] }
+  );
+}
+
+// Оценка цифрой в ответ на «Оцените от 1 до 5».
+async function handleReviewRatingReply(env, message, sender, value) {
+  const draft = await env.ORDERS_KV.get(reviewRateKey(sender.id), 'json');
+  if (!draft?.reviewId) return false;
+  if (value < 1 || value > MAX_REVIEW_RATING) return false;
+
+  const result = await setReviewRating(env, draft.reviewId, draft.productId, value);
+  await env.ORDERS_KV.delete(reviewRateKey(sender.id));
+
+  if (!result.ok) {
+    await sendTelegramAny(env, message.chat.id, 'Отзыв не найден. Перешлите сообщение клиента заново.');
+    return true;
+  }
+
+  await sendTelegramAny(
+    env,
+    message.chat.id,
+    `Оценка ${result.rating}/${MAX_REVIEW_RATING} сохранена: ${reviewStars(result.rating)}`
+  );
+  return true;
 }
 
 async function handleReviewSelection(env, query, reviewId, productId) {
@@ -1737,18 +1967,26 @@ async function handleReviewSelection(env, query, reviewId, productId) {
   const { review, product } = result;
   await answerCallbackAny(env, query.id, `Отзыв добавлен: ${product.title}`);
 
+  const ratingKeyboard = {
+    inline_keyboard: [[1, 2, 3, 4, 5].map(value => ({
+      text: `${value}★`,
+      callback_data: `rrate:${review.id}:${review.productId}:${value}`
+    }))]
+  };
+
   const confirmation = [
     `✅ Отзыв добавлен к товару «${product.title}».`,
     `Автор: ${reviewAuthorLabel(review.author)}.`,
-    'Сообщение было переслано из Telegram, поэтому в карточке видно, от кого отзыв.'
-  ].join('\n');
+    review.photo ? 'Фото клиента прикреплено.' : '',
+    'Оцените отзыв от 1 до 5 — или ответьте цифрой.'
+  ].filter(Boolean).join('\n');
 
   await editTelegramMessageAny(
     env,
     query.message?.chat?.id,
     query.message?.message_id,
     confirmation,
-    { inline_keyboard: [] }
+    ratingKeyboard
   );
 }
 
@@ -1787,6 +2025,13 @@ async function handleForwardedReview(env, message, sender, forwarded) {
 
   const reviewId = crypto.randomUUID();
   const productIds = choices.slice(0, 40).map(product => String(product.id));
+  const photoSizes = Array.isArray(message.photo) ? message.photo : [];
+  const document = message.document;
+  const documentIsImage = document && String(document.mime_type || '').startsWith('image/');
+  const photoFileId = photoSizes.length
+    ? String(photoSizes[photoSizes.length - 1]?.file_id || '')
+    : (documentIsImage ? String(document.file_id || '') : '');
+
   const pending = {
     id: reviewId,
     text: reviewText.slice(0, MAX_REVIEW_TEXT),
@@ -1804,6 +2049,7 @@ async function handleForwardedReview(env, message, sender, forwarded) {
       username: sender.username || ''
     },
     productIds,
+    photoFileId,
     createdAt: new Date().toISOString()
   };
 
@@ -1839,6 +2085,7 @@ async function handleForwardedReview(env, message, sender, forwarded) {
     forwarded.kind === 'user'
       ? 'Сообщение переслано из личного чата — автор настоящий.'
       : 'Сообщение переслано из Telegram.',
+    ...(photoFileId ? ['Фото клиента прикрепим к отзыву.'] : []),
     '',
     `«${truncateText(reviewText, 500)}»`,
     '',
@@ -1877,8 +2124,10 @@ async function handleReviewNumberReply(env, message, sender, index) {
 
   await sendTelegramAny(env, message.chat.id, [
     `✅ Отзыв добавлен к товару «${result.product.title}».`,
-    `Автор: ${reviewAuthorLabel(result.review.author)}.`
-  ].join('\n'));
+    `Автор: ${reviewAuthorLabel(result.review.author)}.`,
+    result.review.photo ? 'Фото клиента прикреплено.' : '',
+    'Оцените отзыв от 1 до 5 — ответьте цифрой.'
+  ].filter(Boolean).join('\n'));
 
   return true;
 }
@@ -1891,6 +2140,11 @@ async function handleCallbackQuery(env, query) {
   const prefix = parts[0];
   const nextStatus = parts[1];
   const orderId = parts.slice(2).join(':');
+
+  if (prefix === 'rrate') {
+    await handleReviewRating(env, query, parts[1] || '', parts[2] || '', parts[3] || '');
+    return;
+  }
 
   if (prefix === 'rvsel') {
     await handleReviewSelection(env, query, parts[1] || '', parts.slice(2).join(':'));
@@ -1942,6 +2196,30 @@ async function handleCallbackQuery(env, query) {
   );
 }
 
+async function topProductsReply(env, days = 7) {
+  const stats = await loadAnalyticsRange(env, days);
+  const choices = await reviewProductChoices(env);
+  const titles = new Map(choices.map(item => [String(item.id), item.title]));
+  const products = (stats.products || []).slice(0, 6);
+
+  if (!products.length) {
+    return '📈 Пока нет данных по товарам. Откройте пару карточек и добавьте товары в корзину.';
+  }
+
+  const lines = [`📈 Топ товаров за ${stats.period.days} дн.`];
+
+  products.forEach((item, index) => {
+    const title = titles.get(String(item.id)) || `Товар ${item.id}`;
+    const toCart = item.view ? Math.round((item.cart / item.view) * 100) : 0;
+    const toOrder = item.cart ? Math.round((item.order / item.cart) * 100) : 0;
+    lines.push(`${index + 1}. ${title}`);
+    lines.push(`   👀 ${item.view} → 🛒 ${item.cart} (${toCart}%) → ✅ ${item.order} (${toOrder}%)`);
+  });
+
+  lines.push('', ...analyticsFunnelLines(stats));
+  return lines.join('\n');
+}
+
 async function handleTelegramUpdate(env, update) {
   if (update.callback_query) {
     await handleCallbackQuery(env, update.callback_query);
@@ -1973,8 +2251,11 @@ async function handleTelegramUpdate(env, update) {
 
   // Если кнопки не нажимаются, менеджер может ответить номером товара.
   if (isManager(sender, env) && /^\d{1,2}$/.test(text)) {
-    const handled = await handleReviewNumberReply(env, message, sender, Number(text));
-    if (handled) return;
+    const handledProduct = await handleReviewNumberReply(env, message, sender, Number(text));
+    if (handledProduct) return;
+
+    const handledRating = await handleReviewRatingReply(env, message, sender, Number(text));
+    if (handledRating) return;
   }
 
   if (text && senderId && !sender.is_bot) {
@@ -2026,6 +2307,9 @@ async function handleTelegramUpdate(env, update) {
       'За 7 дней:',
       ...analyticsFunnelLines(week)
     ].join('\n');
+  } else if (command === 'top' && isManager(sender, env)) {
+    const days = Math.min(30, Math.max(1, Math.round(Number(String(text).split(/\s+/)[1]) || 7)));
+    reply = await topProductsReply(env, days);
   } else {
     const helpLines = [
       'Помогу с заказом:',
@@ -2038,7 +2322,7 @@ async function handleTelegramUpdate(env, update) {
     if (isManager(sender, env)) {
       helpLines.push(
         '',
-        'Менеджеру: /stats — воронка за сегодня и 7 дней. Чтобы добавить отзыв, перешлите боту сообщение клиента — бот покажет автора и предложит выбрать товар.'
+        'Менеджеру: /stats — воронка за сегодня и 7 дней, /top — топ товаров. Чтобы добавить отзыв, перешлите боту сообщение клиента — бот покажет автора и предложит выбрать товар.'
       );
     }
 
@@ -2202,7 +2486,17 @@ export default {
       if (!/^\d{1,12}$/.test(productId)) return json({ reviews: [], count: 0 });
 
       const reviews = await listProductReviews(env, productId);
-      return json({ reviews: reviews.map(publicReview), count: reviews.length });
+      const rated = reviews.filter(review => Number(review.rating) > 0);
+      const averageRating = rated.length
+        ? Math.round((rated.reduce((sum, review) => sum + Number(review.rating), 0) / rated.length) * 10) / 10
+        : 0;
+
+      return json({
+        reviews: reviews.map(publicReview),
+        count: reviews.length,
+        averageRating,
+        ratedCount: rated.length
+      });
     }
 
     // Аналитика воронки — только менеджеру.
@@ -2294,6 +2588,37 @@ export default {
       );
 
       return json({ ok: true, count: ids.length });
+    }
+
+    // Корзина покупателя: по ней бот напомнит, если заказ не оформлен.
+    if (body.type === 'cart') {
+      const items = Array.isArray(body.items)
+        ? body.items
+          .map(item => ({
+            id: String(item?.id || ''),
+            qty: Math.max(1, Math.min(99, Math.round(Number(item?.qty) || 1)))
+          }))
+          .filter(item => /^\d{1,12}$/.test(item.id))
+          .slice(0, 50)
+        : [];
+
+      if (!items.length) {
+        await env.ORDERS_KV.delete(cartKey(user.id));
+        return json({ ok: true, count: 0 });
+      }
+
+      await env.ORDERS_KV.put(
+        cartKey(user.id),
+        JSON.stringify({
+          items,
+          at: new Date().toISOString(),
+          name: user.first_name || '',
+          username: user.username || ''
+        }),
+        { expirationTtl: CART_TTL_SECONDS }
+      );
+
+      return json({ ok: true, count: items.length });
     }
 
     // Карточка клиента: избранное и переписка (только менеджер).
@@ -2783,7 +3108,8 @@ export default {
       // превращать успешное оформление в ошибку.
       await Promise.allSettled([
         notifyManager(env, order),
-        recordOrderAnalytics(env, order)
+        recordOrderAnalytics(env, order),
+        order.user?.id ? env.ORDERS_KV.delete(cartKey(order.user.id)) : Promise.resolve()
       ]);
     }
 
@@ -2791,8 +3117,10 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
-    // Вебхуки проверяем почасово, отчёт отправляем только по утреннему крону.
+    // Вебхуки и корзины проверяем почасово, отчёт — только по утреннему крону.
     ctx.waitUntil(ensureTelegramWebhooks(env, WORKER_URL).catch(() => {}));
+    ctx.waitUntil(sendCartReminders(env).catch(() => {}));
+
     if (event.cron === '0 14 * * *') {
       ctx.waitUntil(sendDailyReport(env));
     }

@@ -1337,6 +1337,37 @@ function saveCart() {
   } catch (error) {
     console.warn('Не удалось сохранить корзину:', error);
   }
+
+  scheduleCartSync();
+}
+
+// Отправляем корзину в Worker, чтобы бот напомнил о ней, если заказ не оформлен.
+let cartSyncTimer = null;
+
+function scheduleCartSync() {
+  if (!ORDERS_ENDPOINT) return;
+  if (cartSyncTimer) clearTimeout(cartSyncTimer);
+  cartSyncTimer = setTimeout(syncCartToWorker, 1500);
+}
+
+async function syncCartToWorker() {
+  cartSyncTimer = null;
+  const initData = ensureTelegramApp()?.initData || '';
+  if (!ORDERS_ENDPOINT || !initData) return;
+
+  try {
+    await fetch(ORDERS_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        type: 'cart',
+        initData,
+        items: cart.map(item => ({ id: String(item.id), qty: Number(item.qty) || 1 }))
+      })
+    });
+  } catch (error) {
+    // напоминание — не критичная функция
+  }
 }
 
 function triggerHaptic(type = 'light') {
@@ -3530,6 +3561,13 @@ function reviewInitials(name) {
   return initials || 'К';
 }
 
+function renderReviewStars(rating) {
+  const value = Math.max(0, Math.min(5, Math.round(Number(rating) || 0)));
+  if (!value) return '';
+
+  return `<div class="product-review-stars" aria-label="Оценка ${value} из 5">${'★'.repeat(value)}<span>${'☆'.repeat(5 - value)}</span></div>`;
+}
+
 function renderReviewCard(review) {
   const author = review?.author || {};
   const name = author.name || 'Клиент';
@@ -3537,6 +3575,9 @@ function renderReviewCard(review) {
   const date = formatReviewDate(review?.at);
   const sourceLink = /^https:\/\/t\.me\//i.test(review?.source?.link || '')
     ? review.source.link
+    : '';
+  const photo = /^https:\/\/[^ ]+\/media\/[0-9a-f-]{36}$/i.test(String(review?.photo || ''))
+    ? review.photo
     : '';
 
   return `
@@ -3549,6 +3590,7 @@ function renderReviewCard(review) {
             <span>${username ? escapeHtml(username) : 'клиент магазина'}</span>
             ${date ? `<span>·</span><time datetime="${escapeHtml(review.at || '')}">${escapeHtml(date)}</time>` : ''}
           </div>
+          ${renderReviewStars(review?.rating)}
         </div>
       </div>
       <div class="product-review-badge">
@@ -3556,6 +3598,12 @@ function renderReviewCard(review) {
         ${review?.verified ? 'Проверенный отзыв из Telegram' : 'Отзыв из Telegram'}
       </div>
       <p class="product-review-text">${escapeHtml(review?.text || '')}</p>
+      ${photo ? `
+        <button type="button" class="product-review-photo-btn"
+                onclick="openLightbox('${escapeHtml(photo)}', 'Фото отзыва')">
+          <img class="product-review-photo" src="${escapeHtml(photo)}" alt="Фото из отзыва"
+               loading="lazy" decoding="async" onerror="imageFallback(this)">
+        </button>` : ''}
       ${sourceLink ? `<a class="product-review-source" href="${escapeHtml(sourceLink)}" target="_blank" rel="noopener">Открыть источник в Telegram</a>` : ''}
     </article>`;
 }
@@ -3579,10 +3627,16 @@ function renderProductReviewsModal(productId, reviews, { loading = false } = {})
     return;
   }
 
+  const rated = reviews.filter(review => Number(review?.rating) > 0);
+  const averageRating = rated.length
+    ? rated.reduce((sum, review) => sum + Number(review.rating), 0) / rated.length
+    : 0;
+
   body.innerHTML = `
     <div class="product-reviews-summary">
       <span class="product-reviews-summary-count">${reviews.length}</span>
       <span>${plural(reviews.length, 'отзыв', 'отзыва', 'отзывов')} от клиентов</span>
+      ${rated.length ? `<span class="product-reviews-average">${averageRating.toFixed(1).replace('.', ',')} ★</span>` : ''}
     </div>
     <div class="product-reviews-list">
       ${reviews.map(renderReviewCard).join('')}
@@ -6861,6 +6915,7 @@ document.addEventListener('DOMContentLoaded', () => {
   initTelegramBanner();
   initPwa();
   initAnalytics();
+  scheduleCartSync();
   initSearchMotion();
   initTrustMarquee();
   initCardSpotlight();

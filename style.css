@@ -1126,6 +1126,9 @@ button.about-step:focus-visible { outline: 2px solid var(--accent); outline-offs
 .product-review-author { min-width: 0; flex: 1; }
 .product-review-name { font-size: 13px; font-weight: 800; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .product-review-meta { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; font-size: 11px; color: var(--text-3); }
+.product-review-stars { margin-top: 4px; font-size: 13px; line-height: 1; letter-spacing: 1px; color: #ffb300; }
+.product-review-stars span { color: rgba(255, 255, 255, 0.22); }
+.product-reviews-average { color: #ffb300; font-weight: 900; white-space: nowrap; }
 .product-review-badge {
   display: inline-flex;
   align-items: center;
@@ -1142,6 +1145,19 @@ button.about-step:focus-visible { outline: 2px solid var(--accent); outline-offs
   letter-spacing: 0.5px;
 }
 .product-review-text { font-size: 13px; line-height: 1.6; color: var(--text); white-space: pre-line; overflow-wrap: anywhere; }
+.product-review-photo-btn {
+  display: block;
+  width: 100%;
+  max-width: 240px;
+  margin-top: 10px;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #000;
+  cursor: zoom-in;
+}
+.product-review-photo { display: block; width: 100%; max-height: 240px; object-fit: cover; }
 .product-review-source { display: inline-flex; margin-top: 10px; font-size: 11px; font-weight: 700; color: var(--success); text-decoration: none; }
 .product-reviews-trust {
   display: flex;
