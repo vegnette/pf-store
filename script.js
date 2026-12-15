@@ -3648,6 +3648,13 @@ function renderReviewCard(review) {
 
   return `
     <article class="product-review-card">
+      ${isManager ? `
+        <button type="button" class="product-review-delete"
+                data-review-delete="${escapeHtml(review.id)}"
+                data-review-product="${escapeHtml(review.productId)}"
+                aria-label="Удалить отзыв" title="Удалить отзыв">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
+        </button>` : ''}
       <div class="product-review-head">
         <div class="product-review-avatar" aria-hidden="true">${escapeHtml(reviewInitials(name))}</div>
         <div class="product-review-author">
@@ -3672,6 +3679,63 @@ function renderReviewCard(review) {
         </button>` : ''}
       ${sourceLink ? `<a class="product-review-source" href="${escapeHtml(sourceLink)}" target="_blank" rel="noopener">Открыть источник в Telegram</a>` : ''}
     </article>`;
+}
+
+function deleteProductReview(button) {
+  const reviewId = button?.dataset.reviewDelete;
+  const productId = button?.dataset.reviewProduct;
+  if (!reviewId || !productId) return;
+
+  openConfirm({
+    title: 'Удалить отзыв?',
+    text: 'Отзыв и прикреплённое фото исчезнут у всех покупателей. Восстановить не получится.',
+    confirmText: 'УДАЛИТЬ',
+    onConfirm: async () => {
+      const initData = ensureTelegramApp()?.initData || '';
+      if (!ORDERS_ENDPOINT || !initData) {
+        showToast('Откройте сайт через Telegram, чтобы удалять отзывы', 'error');
+        return;
+      }
+
+      try {
+        const response = await fetch(ORDERS_ENDPOINT, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            type: 'review-delete',
+            reviewId,
+            productId,
+            initData
+          })
+        });
+
+        if (!response.ok) {
+          showToast('Не удалось удалить отзыв', 'error');
+          return;
+        }
+
+        const key = String(productId);
+        const next = (productReviews.get(key) || [])
+          .filter(review => String(review.id) !== String(reviewId));
+        productReviews.set(key, next);
+        updateProductReviewsButton(key, next.length);
+
+        if (
+          reviewsModalProduct &&
+          String(reviewsModalProduct.id) === key &&
+          document.getElementById('reviewsModal')?.classList.contains('active')
+        ) {
+          renderProductReviewsModal(key, next);
+        }
+
+        playSound('success');
+        triggerHaptic('success');
+        showToast('Отзыв удалён', 'success');
+      } catch (error) {
+        showToast('Нет связи с сервером', 'error');
+      }
+    }
+  });
 }
 
 function renderProductReviewsModal(productId, reviews, { loading = false } = {}) {
@@ -6586,6 +6650,10 @@ function bindEvents() {
   document.getElementById('closeCart')?.addEventListener('click', () => closeModal('cartModal'));
   document.getElementById('closeProduct')?.addEventListener('click', () => closeModal('productModal'));
   document.getElementById('closeReviews')?.addEventListener('click', () => closeModal('reviewsModal'));
+  document.getElementById('reviewsBody')?.addEventListener('click', event => {
+    const deleteButton = event.target.closest('[data-review-delete]');
+    if (deleteButton) deleteProductReview(deleteButton);
+  });
   document.getElementById('closeAnalytics')?.addEventListener('click', () => closeModal('analyticsModal'));
   document.getElementById('openAnalyticsBtn')?.addEventListener('click', openAnalytics);
   document.getElementById('analyticsBody')?.addEventListener('click', event => {

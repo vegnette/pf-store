@@ -810,6 +810,18 @@ async function deleteProductReviews(env, productId) {
   await Promise.all(list.keys.map(key => env.ORDERS_KV.delete(key.name)));
 }
 
+async function deleteReviewById(env, reviewId, productId) {
+  const review = await env.ORDERS_KV.get(reviewKey(productId, reviewId), 'json');
+  if (!review) return null;
+
+  await env.ORDERS_KV.delete(reviewKey(productId, reviewId));
+
+  const mediaId = mediaIdFromUrl(review.photo || '');
+  if (mediaId) await deleteMedia(env, mediaId);
+
+  return review;
+}
+
 // Список товаров для кнопок «к какому товару добавить отзыв».
 // Берём базовые названия и товары из KV, скрытые не показываем.
 async function reviewProductChoices(env) {
@@ -2221,6 +2233,65 @@ async function handleReviewRatingReply(env, message, sender, value) {
   return true;
 }
 
+async function handleReviewDelete(env, query, reviewId, productId) {
+  const from = query.from || {};
+
+  if (!isManager(from, env)) {
+    await answerCallbackAny(env, query.id, 'Нет прав менеджера', true);
+    return;
+  }
+
+  const review = await deleteReviewById(env, reviewId, productId);
+  if (!review) {
+    await answerCallbackAny(env, query.id, 'Отзыв уже удалён', true);
+    return;
+  }
+
+  await answerCallbackAny(env, query.id, 'Отзыв удалён');
+
+  const choices = await reviewProductChoices(env);
+  const product = choices.find(item => String(item.id) === String(productId));
+  const title = product?.title || `Товар ${productId}`;
+
+  await editTelegramMessageAny(
+    env,
+    query.message?.chat?.id,
+    query.message?.message_id,
+    `🗑 Отзыв к товару «${title}» удалён.`,
+    { inline_keyboard: [] }
+  );
+}
+
+async function adminReviewsData(env) {
+  const list = await env.ORDERS_KV.list({ prefix: 'review:' });
+  const reviews = (await Promise.all(
+    list.keys.map(key => env.ORDERS_KV.get(key.name, 'json'))
+  ))
+    .filter(Boolean)
+    .sort((a, b) => new Date(b.at || 0) - new Date(a.at || 0))
+    .slice(0, 10);
+
+  if (!reviews.length) return { text: '🧾 Отзывов пока нет.', keyboard: { inline_keyboard: [] } };
+
+  const choices = await reviewProductChoices(env);
+  const titles = new Map(choices.map(item => [String(item.id), item.title]));
+  const lines = ['🧾 Последние отзывы'];
+  const rows = [];
+
+  reviews.forEach(review => {
+    const title = titles.get(String(review.productId)) || `Товар ${review.productId}`;
+    const rating = Number(review.rating) > 0 ? `${review.rating}★` : 'без оценки';
+    lines.push(`• ${truncateText(title, 32)} — ${review.author?.name || 'Клиент'}, ${rating}`);
+    rows.push([{
+      text: `🗑 ${truncateText(title, 40)}`,
+      callback_data: `rdel:${review.id}:${review.productId}`
+    }]);
+  });
+
+  lines.push('', 'Нажмите кнопку, чтобы удалить отзыв.');
+  return { text: lines.join('\n'), keyboard: { inline_keyboard: rows } };
+}
+
 async function handleReviewSelection(env, query, reviewId, productId) {
   const from = query.from || {};
 
@@ -2250,10 +2321,13 @@ async function handleReviewSelection(env, query, reviewId, productId) {
   await answerCallbackAny(env, query.id, `Отзыв добавлен: ${product.title}`);
 
   const ratingKeyboard = {
-    inline_keyboard: [[1, 2, 3, 4, 5].map(value => ({
-      text: `${value}★`,
-      callback_data: `rrate:${review.id}:${review.productId}:${value}`
-    }))]
+    inline_keyboard: [
+      [1, 2, 3, 4, 5].map(value => ({
+        text: `${value}★`,
+        callback_data: `rrate:${review.id}:${review.productId}:${value}`
+      })),
+      [{ text: '🗑 Удалить отзыв', callback_data: `rdel:${review.id}:${review.productId}` }]
+    ]
   };
 
   const confirmation = [
@@ -2408,8 +2482,16 @@ async function handleReviewNumberReply(env, message, sender, index) {
     `✅ Отзыв добавлен к товару «${result.product.title}».`,
     `Автор: ${reviewAuthorLabel(result.review.author)}.`,
     result.review.photo ? 'Фото клиента прикреплено.' : '',
-    'Оцените отзыв от 1 до 5 — ответьте цифрой.'
-  ].filter(Boolean).join('\n'));
+    'Оцените отзыв от 1 до 5 — кнопкой или цифрой.'
+  ].filter(Boolean).join('\n'), {
+    inline_keyboard: [
+      [1, 2, 3, 4, 5].map(value => ({
+        text: `${value}★`,
+        callback_data: `rrate:${result.review.id}:${result.review.productId}:${value}`
+      })),
+      [{ text: '🗑 Удалить отзыв', callback_data: `rdel:${result.review.id}:${result.review.productId}` }]
+    ]
+  });
 
   return true;
 }
@@ -2642,6 +2724,11 @@ async function handleCallbackQuery(env, query) {
     return;
   }
 
+  if (prefix === 'rdel') {
+    await handleReviewDelete(env, query, parts[1] || '', parts[2] || '');
+    return;
+  }
+
   if (prefix === 'rvsel') {
     await handleReviewSelection(env, query, parts[1] || '', parts.slice(2).join(':'));
     return;
@@ -2829,6 +2916,10 @@ async function handleTelegramUpdate(env, update) {
     keyboard = { inline_keyboard: rows };
   } else if (command === 'reserves' && isManager(sender, env)) {
     reply = await reservationsReply(env);
+  } else if (command === 'reviews' && isManager(sender, env)) {
+    const data = await adminReviewsData(env);
+    reply = data.text;
+    keyboard = data.keyboard;
   } else if (command === 'cancel' && isManager(sender, env)) {
     await env.ORDERS_KV.delete(broadcastDraftKey(sender.id));
     reply = 'Черновик рассылки отменён.';
@@ -2844,7 +2935,7 @@ async function handleTelegramUpdate(env, update) {
     if (isManager(sender, env)) {
       helpLines.push(
         '',
-        'Менеджеру: /stats — воронка, /top — топ товаров, /send — рассылка по сегменту, /reserves — брони. Чтобы добавить отзыв, перешлите боту сообщение клиента.'
+        'Менеджеру: /stats — воронка, /top — топ товаров, /send — рассылка по сегменту, /reserves — брони, /reviews — последние отзывы с удалением. Чтобы добавить отзыв, перешлите боту сообщение клиента.'
       );
     }
 
@@ -3237,6 +3328,22 @@ export default {
           status: 'pending'
         }
       });
+    }
+
+    // Удаление отзыва менеджером из мини-приложения.
+    if (body.type === 'review-delete') {
+      if (!manager) return json({ error: 'manager_only' }, 403);
+
+      const reviewId = String(body.reviewId || '').trim();
+      const productId = String(body.productId || '').trim();
+      if (!/^[0-9a-f-]{36}$/i.test(reviewId) || !/^\d{1,12}$/.test(productId)) {
+        return json({ error: 'invalid_review' }, 400);
+      }
+
+      const review = await deleteReviewById(env, reviewId, productId);
+      if (!review) return json({ error: 'not_found' }, 404);
+
+      return json({ ok: true });
     }
 
     // Карточка клиента: избранное и переписка (только менеджер).
