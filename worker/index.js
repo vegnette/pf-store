@@ -1665,6 +1665,149 @@ async function reservationsReply(env) {
   return lines.join('\n');
 }
 
+// --- ИНБОКС И ИСТОРИЯ ДЕЙСТВИЙ ---
+
+async function logManagerAction(env, actor, type, summary) {
+  if (!actor?.id) return;
+
+  try {
+    const at = new Date().toISOString();
+    const id = crypto.randomUUID();
+    await env.ORDERS_KV.put(`action:${at}:${id}`, JSON.stringify({
+      id,
+      at,
+      type,
+      summary,
+      actor: {
+        id: actor.id,
+        name: actor.first_name || actor.name || '',
+        username: actor.username || ''
+      }
+    }), { expirationTtl: 90 * 24 * 60 * 60 });
+  } catch (error) {
+    console.error('action_log_failed', String(error?.message || error));
+  }
+}
+
+async function listManagerActions(env, limit = 50) {
+  const list = await env.ORDERS_KV.list({ prefix: 'action:' });
+  const names = list.keys.map(key => key.name).sort().reverse().slice(0, limit);
+  const actions = await Promise.all(names.map(name => env.ORDERS_KV.get(name, 'json')));
+  return actions.filter(Boolean);
+}
+
+async function buildManagerInbox(env) {
+  const now = Date.now();
+  const orders = (await listOrders(env)).filter(order => !isTestOrder(order));
+  const newOrders = orders
+    .filter(order => normalizeStatus(order.status) === 'created')
+    .sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
+
+  const reservations = [];
+  const reserveList = await env.ORDERS_KV.list({ prefix: 'reserve:' });
+  for (const key of reserveList.keys) {
+    const reservation = await env.ORDERS_KV.get(key.name, 'json');
+    if (reservation && ['pending', 'active'].includes(reservation.status)) reservations.push(reservation);
+  }
+  const pendingReservations = reservations.filter(item => item.status === 'pending');
+  const activeReservations = reservations.filter(item => item.status === 'active');
+
+  const reviewList = await env.ORDERS_KV.list({ prefix: 'review:' });
+  const reviews = (await Promise.all(reviewList.keys.map(key => env.ORDERS_KV.get(key.name, 'json'))))
+    .filter(Boolean)
+    .sort((a, b) => new Date(b.at || 0) - new Date(a.at || 0));
+  const recentReviews = reviews.filter(review => now - new Date(review.at || 0).getTime() < 7 * 24 * 60 * 60 * 1000);
+
+  const catalog = await buildProductCatalogMap(env);
+  const hidden = new Set(await getHiddenProducts(env));
+  const lowStock = [];
+  const stockList = await env.ORDERS_KV.list({ prefix: 'stock:' });
+  for (const key of stockList.keys) {
+    const productId = key.name.slice('stock:'.length);
+    if (hidden.has(productId)) continue;
+    const stock = Number(await env.ORDERS_KV.get(key.name));
+    if (!Number.isFinite(stock)) continue;
+    if (stock > 1) continue;
+
+    const info = catalog.get(productId);
+    lowStock.push({
+      id: productId,
+      title: info?.title || `Товар ${productId}`,
+      stock
+    });
+  }
+  lowStock.sort((a, b) => a.stock - b.stock);
+
+  const messages = [];
+  const messageList = await env.ORDERS_KV.list({ prefix: 'msgs:' });
+  for (const key of messageList.keys) {
+    const record = await env.ORDERS_KV.get(key.name, 'json');
+    const items = Array.isArray(record?.items) ? record.items : [];
+    const buyerMessage = [...items].reverse().find(item => item.role === 'buyer');
+    if (!buyerMessage) continue;
+    const at = new Date(buyerMessage.at || 0).getTime();
+    if (!Number.isFinite(at) || now - at > 48 * 60 * 60 * 1000) continue;
+    messages.push({
+      userId: key.name.slice('msgs:'.length),
+      name: buyerMessage.name || 'Клиент',
+      text: buyerMessage.text || '',
+      at: buyerMessage.at
+    });
+  }
+  messages.sort((a, b) => new Date(b.at || 0) - new Date(a.at || 0));
+
+  const titles = new Map(
+    [...catalog.entries()].map(([id, info]) => [String(id), info.title])
+  );
+
+  return {
+    orders: {
+      count: newOrders.length,
+      latest: newOrders.slice(0, 3).map(order => ({
+        id: order.id,
+        total: Number(order.total) || 0,
+        name: order.customer?.name || order.user?.first_name || 'Покупатель',
+        at: order.createdAt || order.updatedAt
+      }))
+    },
+    reservations: {
+      pending: pendingReservations.length,
+      active: activeReservations.length,
+      latest: reservations
+        .sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0))
+        .slice(0, 3)
+        .map(reservation => ({
+          id: reservation.id,
+          title: reservation.productTitle,
+          name: reservation.user?.name || 'Клиент',
+          status: reservation.status,
+          deposit: reservation.deposit,
+          expiresAt: reservation.expiresAt
+        }))
+    },
+    reviews: {
+      count: recentReviews.length,
+      latest: recentReviews.slice(0, 3).map(review => ({
+        id: review.id,
+        productId: review.productId,
+        productTitle: titles.get(String(review.productId)) || `Товар ${review.productId}`,
+        author: review.author?.name || 'Клиент',
+        rating: Number(review.rating) || 0,
+        text: review.text
+      }))
+    },
+    messages: {
+      count: messages.length,
+      latest: messages.slice(0, 3)
+    },
+    stock: {
+      count: lowStock.length,
+      latest: lowStock.slice(0, 5)
+    },
+    total: newOrders.length + pendingReservations.length + lowStock.length
+  };
+}
+
 // Постоянная база пользователей бота для рассылки о новых товарах.
 async function registerBotUser(env, userId, profile = {}) {
   const id = String(userId || '').trim();
@@ -2248,6 +2391,12 @@ async function handleReviewDelete(env, query, reviewId, productId) {
   }
 
   await answerCallbackAny(env, query.id, 'Отзыв удалён');
+  await logManagerAction(
+    env,
+    from,
+    'review',
+    `Удалил отзыв: «${truncateText(review.text, 60)}» — ${review.author?.name || 'Клиент'}`
+  );
 
   const choices = await reviewProductChoices(env);
   const product = choices.find(item => String(item.id) === String(productId));
@@ -2566,6 +2715,13 @@ async function handleReservationAction(env, query, reservationId, action) {
       { inline_keyboard: [[{ text: 'Написать менеджеру', url: `https://t.me/${MANAGER_USERNAME}` }]] }
     );
 
+    await logManagerAction(
+      env,
+      from,
+      'reservation',
+      `Бронь «${reservation.productTitle}»: оплата получена (${formatMoney(reservation.deposit)})`
+    );
+
     return;
   }
 
@@ -2598,6 +2754,8 @@ async function handleReservationAction(env, query, reservationId, action) {
       reservation.user?.id,
       `❌ Бронь на «${reservation.productTitle}» отменена. Предоплату вернёт менеджер.`
     );
+
+    await logManagerAction(env, from, 'reservation', `Бронь «${reservation.productTitle}»: отменена`);
     return;
   }
 
@@ -2626,6 +2784,8 @@ async function handleReservationAction(env, query, reservationId, action) {
       reservation.user?.id,
       `✅ ${reservation.productTitle} выдан. Спасибо за покупку! Гарантия 14 дней.`
     );
+
+    await logManagerAction(env, from, 'reservation', `Бронь «${reservation.productTitle}»: выдана`);
   }
 }
 
@@ -2696,6 +2856,13 @@ async function startBroadcast(env, message, sender, draft, text) {
     `📣 Рассылка запущена: ${userIds.length} получателей. Отчёт придёт после завершения.`
   );
 
+  await logManagerAction(
+    env,
+    sender,
+    'broadcast',
+    `Рассылка «${segmentLabel(draft.segment)}»: ${userIds.length} получателей`
+  );
+
   await processBroadcastJob(env, id);
   return true;
 }
@@ -2756,7 +2923,8 @@ async function handleCallbackQuery(env, query) {
     return;
   }
 
-  if (normalizeStatus(order.status) === status) {
+  const previousStatus = normalizeStatus(order.status);
+  if (previousStatus === status) {
     await answerCallback(env, token, query.id, `Уже ${ORDER_STATUS_LABELS[status]}`);
     return;
   }
@@ -2765,6 +2933,13 @@ async function handleCallbackQuery(env, query) {
   await putOrder(env, order);
   await answerCallback(env, token, query.id, `Статус: ${ORDER_STATUS_LABELS[status]}`);
   await notifyBuyer(env, order, status);
+
+  await logManagerAction(
+    env,
+    from,
+    'order',
+    `Заказ ${order.id}: ${ORDER_STATUS_LABELS[previousStatus]} → ${ORDER_STATUS_LABELS[status]}`
+  );
 
   const marker = '\n\n──────────\n';
   const baseText = String(query.message?.text || `Заказ ${order.id}`);
@@ -3123,6 +3298,26 @@ export default {
       return json(await loadAnalyticsRange(env, days));
     }
 
+    // Единый инбокс менеджера: заказы, брони, отзывы, сообщения, остатки.
+    if (url.pathname === '/inbox' && request.method === 'GET') {
+      const initData = url.searchParams.get('initData') || '';
+      const user = await verifyAnyBot(initData, env);
+      if (!user) return json({ error: 'invalid_init_data' }, 401);
+      if (!isManager(user, env)) return json({ error: 'manager_only' }, 403);
+
+      return json(await buildManagerInbox(env));
+    }
+
+    // История действий менеджеров.
+    if (url.pathname === '/actions' && request.method === 'GET') {
+      const initData = url.searchParams.get('initData') || '';
+      const user = await verifyAnyBot(initData, env);
+      if (!user) return json({ error: 'invalid_init_data' }, 401);
+      if (!isManager(user, env)) return json({ error: 'manager_only' }, 403);
+
+      return json({ actions: await listManagerActions(env, 50) });
+    }
+
     // Фото товара из KV: /media/<uuid>. Отдаём с длинным кешем.
     if (url.pathname.startsWith('/media/') && request.method === 'GET') {
       return serveMedia(request, env, ctx, url.pathname.slice('/media/'.length));
@@ -3343,6 +3538,13 @@ export default {
       const review = await deleteReviewById(env, reviewId, productId);
       if (!review) return json({ error: 'not_found' }, 404);
 
+      await logManagerAction(
+        env,
+        user,
+        'review',
+        `Удалил отзыв: «${truncateText(review.text, 60)}» — ${review.author?.name || 'Клиент'}`
+      );
+
       return json({ ok: true });
     }
 
@@ -3372,11 +3574,19 @@ export default {
       if (!productId) return json({ error: 'invalid_product' }, 400);
 
       const stock = Math.max(0, Math.min(999, Math.round(Number(body.stock) || 0)));
+      const previousStockValue = await env.ORDERS_KV.get(stockKey(productId));
       await env.ORDERS_KV.put(stockKey(productId), String(stock));
 
       const notified = stock > 0
         ? await notifyWatchers(env, productId, String(body.title || ''), Number(body.price) || 0)
         : 0;
+
+      await logManagerAction(
+        env,
+        user,
+        'stock',
+        `Наличие «${String(body.title || `Товар ${productId}`)}»: ${previousStockValue ?? '—'} → ${stock}`
+      );
 
       return json({ stock, notified });
     }
@@ -3529,6 +3739,8 @@ export default {
       if (typeof ctx?.waitUntil === 'function') ctx.waitUntil(broadcast);
       else await broadcast;
 
+      await logManagerAction(env, user, 'product', `Добавил товар «${title}» — ${formatMoney(price)}`);
+
       return json({ product });
     }
 
@@ -3550,6 +3762,12 @@ export default {
         await env.ORDERS_KV.delete(productKey(productId));
         await Promise.all(watches.keys.map(key => env.ORDERS_KV.delete(key.name)));
         await deleteProductReviews(env, productId);
+        await logManagerAction(
+          env,
+          user,
+          'product',
+          `Убрал базовый товар «${BASE_PRODUCT_TITLES[productId] || `#${productId}`}» с витрины`
+        );
         return json({ ok: true, hidden: true });
       }
 
@@ -3570,6 +3788,8 @@ export default {
       await env.ORDERS_KV.delete(productKey(productId));
       await Promise.all(watches.keys.map(key => env.ORDERS_KV.delete(key.name)));
       await deleteProductReviews(env, productId);
+
+      await logManagerAction(env, user, 'product', `Удалил товар «${custom.title || `#${productId}`}» навсегда`);
 
       return json({ ok: true });
     }
@@ -3683,6 +3903,24 @@ export default {
           : 0;
         const priceDropNotified = await notifyFavoriters(env, productId, title, previousPrice, price);
 
+        const changes = [];
+        if (Number(custom.price) !== price) {
+          changes.push(`цена ${formatMoney(custom.price)} → ${formatMoney(price)}`);
+        }
+        if (Number.isFinite(previousStock) && Number(previousStock) !== stock) {
+          changes.push(`остаток ${previousStock} → ${stock}`);
+        }
+        if (nextImages) changes.push('фото');
+        if (videoChanged) changes.push('видео');
+        if (gift) changes.push('подарок');
+
+        await logManagerAction(
+          env,
+          user,
+          'product',
+          `Изменил «${title}»${changes.length ? `: ${changes.join(', ')}` : ''}`
+        );
+
         return json({
           product: { ...updated, stock, images: updated.images || custom.images || [] },
           notified,
@@ -3729,6 +3967,24 @@ export default {
       // Снижение цены — повод написать тем, у кого товар в избранном.
       const priceDropNotified = await notifyFavoriters(env, productId, title, previousPrice, price);
 
+      const changes = [];
+      if (Number(previousPrice) !== price) {
+        changes.push(`цена ${formatMoney(previousPrice)} → ${formatMoney(price)}`);
+      }
+      if (Number.isFinite(previousStock) && Number(previousStock) !== stock) {
+        changes.push(`остаток ${previousStock} → ${stock}`);
+      }
+      if (nextImages) changes.push('фото');
+      if (videoChanged) changes.push('видео');
+      if (gift) changes.push('подарок');
+
+      await logManagerAction(
+        env,
+        user,
+        'product',
+        `Изменил «${title}»${changes.length ? `: ${changes.join(', ')}` : ''}`
+      );
+
       return json({ product: { ...product, stock }, notified, priceDropNotified });
     }
 
@@ -3741,11 +3997,20 @@ export default {
 
       const status = STATUS_ALIASES[body.status] || body.status;
       if (!ORDER_STATUSES.includes(status)) return json({ error: 'bad_status' }, 400);
-      if (normalizeStatus(order.status) === status) return json({ order });
+      const previousStatus = normalizeStatus(order.status);
+      if (previousStatus === status) return json({ order });
 
       applyOrderStatus(order, status, user.username || user.first_name || 'manager');
       await putOrder(env, order);
       await notifyBuyer(env, order, status);
+
+      await logManagerAction(
+        env,
+        user,
+        'order',
+        `Заказ ${order.id}: ${ORDER_STATUS_LABELS[previousStatus]} → ${ORDER_STATUS_LABELS[status]}`
+      );
+
       return json({ order });
     }
 

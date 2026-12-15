@@ -3524,6 +3524,128 @@ textarea:focus-visible,
 .analytics-empty-title { font-size: 14px; font-weight: 800; text-transform: uppercase; margin-bottom: 6px; }
 .analytics-empty p { font-size: 12px; color: var(--text-2); line-height: 1.55; }
 
+/* Инбокс менеджера */
+.manager-inbox {
+  padding: 16px;
+  border-bottom: 1px solid var(--border);
+}
+.inbox-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.inbox-kicker { font-size: 10px; font-weight: 800; letter-spacing: 2px; color: var(--accent); text-transform: uppercase; margin-bottom: 4px; }
+.inbox-title { font-size: 22px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.5px; }
+.inbox-refresh {
+  padding: 8px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.7px;
+  text-transform: uppercase;
+  cursor: pointer;
+}
+.inbox-refresh:active { border-color: var(--accent); color: var(--accent); }
+.inbox-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.inbox-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  color: var(--text);
+  text-align: left;
+  font-family: inherit;
+  cursor: pointer;
+}
+.inbox-card.hot { border-color: rgba(255, 149, 0, 0.35); background: rgba(255, 149, 0, 0.05); }
+.inbox-card--wide { grid-column: 1 / -1; }
+.inbox-card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.inbox-card-title { font-size: 11px; font-weight: 800; letter-spacing: 0.6px; text-transform: uppercase; }
+.inbox-count {
+  min-width: 22px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 11px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 900;
+}
+.inbox-card.hot .inbox-count { background: var(--warning); color: #000; }
+.inbox-card-hint { font-size: 9px; color: var(--text-3); text-transform: uppercase; letter-spacing: 0.3px; }
+.inbox-line { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--text-2); min-width: 0; }
+.inbox-line span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.inbox-line b { font-weight: 700; color: var(--text); white-space: nowrap; }
+.inbox-stock {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-family: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.inbox-stock span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.inbox-stock b { color: var(--warning); white-space: nowrap; }
+.inbox-loading, .inbox-empty {
+  grid-column: 1 / -1;
+  padding: 22px 16px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-3);
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+.inbox-flash { animation: inboxFlash 1.6s ease; }
+@keyframes inboxFlash {
+  0%, 100% { box-shadow: none; }
+  25%, 75% { box-shadow: 0 0 0 2px var(--accent); }
+}
+
+/* История действий */
+.history-list { display: flex; flex-direction: column; gap: 10px; }
+.history-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+}
+.history-dot { width: 8px; height: 8px; margin-top: 5px; flex: none; border-radius: 50%; background: var(--text-3); }
+.history-dot--product { background: var(--success); }
+.history-dot--order { background: var(--accent); }
+.history-dot--review { background: var(--danger); }
+.history-dot--stock { background: var(--warning); }
+.history-dot--reservation { background: #ffb300; }
+.history-dot--broadcast { background: #7c5cff; }
+.history-info { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.history-summary { font-size: 12px; line-height: 1.45; color: var(--text); overflow-wrap: anywhere; }
+.history-meta { font-size: 10px; color: var(--text-3); text-transform: uppercase; letter-spacing: 0.3px; }
+
 @media (prefers-reduced-motion: reduce) {
   .reveal { opacity: 1; transform: none; transition: none; }
   .resume-banner { animation: none; }

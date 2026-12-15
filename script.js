@@ -2062,6 +2062,7 @@ function applyManagerUI() {
 
   if (isManager && ['favorites', 'about'].includes(currentView)) setView('home');
   if (!isManager && currentView === 'edit') setView('home');
+  if (isManager) loadManagerInbox();
 }
 
 function applyTelegramUser(user) {
@@ -3948,6 +3949,193 @@ function openAnalytics() {
   playSound('tap');
   triggerHaptic('selection');
   loadAnalytics();
+}
+
+// ============================================================
+// ИНБОКС И ИСТОРИЯ ДЕЙСТВИЙ (МЕНЕДЖЕР)
+// ============================================================
+
+function inboxTime(value) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleString('ru-RU', {
+    day: 'numeric',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit'
+  });
+}
+
+function renderManagerInbox(data) {
+  const grid = document.getElementById('inboxGrid');
+  if (!grid) return;
+
+  const orders = data?.orders || {};
+  const reservations = data?.reservations || {};
+  const reviews = data?.reviews || {};
+  const messages = data?.messages || {};
+  const stock = data?.stock || {};
+  const total = Number(data?.total) || 0;
+
+  const badge = document.getElementById('navEditBadge');
+  if (badge) {
+    badge.textContent = String(total);
+    badge.hidden = total <= 0;
+  }
+
+  const reservationsCount = Number(reservations.pending || 0) + Number(reservations.active || 0);
+  const hasAnything = Number(orders.count) || reservationsCount || Number(reviews.count) || Number(messages.count) || Number(stock.count);
+
+  if (!hasAnything) {
+    grid.innerHTML = '<div class="inbox-empty">Всё спокойно — новых задач нет.</div>';
+    return;
+  }
+
+  const orderLines = (orders.latest || []).map(order => `
+    <div class="inbox-line">
+      <span>${escapeHtml(order.name || 'Покупатель')}</span>
+      <b>${formatPrice(order.total)}</b>
+    </div>`).join('');
+
+  const reservationLines = (reservations.latest || []).map(item => `
+    <div class="inbox-line">
+      <span>${escapeHtml(item.title || 'Товар')}</span>
+      <b>${item.status === 'pending' ? 'ждёт оплату' : 'активна'}</b>
+    </div>`).join('');
+
+  const reviewLines = (reviews.latest || []).map(item => `
+    <div class="inbox-line">
+      <span>${escapeHtml(item.productTitle)} · ${escapeHtml(item.author)}</span>
+      <b>${item.rating ? `${item.rating}★` : '—'}</b>
+    </div>`).join('');
+
+  const messageLines = (messages.latest || []).map(item => `
+    <div class="inbox-line">
+      <span>${escapeHtml(item.name)}</span>
+      <b>${escapeHtml(String(item.text || '').slice(0, 34))}</b>
+    </div>`).join('');
+
+  const stockLines = (stock.latest || []).map(item => `
+    <button type="button" class="inbox-stock" data-inbox-product="${escapeHtml(item.id)}">
+      <span>${escapeHtml(item.title)}</span>
+      <b>${item.stock} шт.</b>
+    </button>`).join('');
+
+  grid.innerHTML = `
+    <button type="button" class="inbox-card ${Number(orders.count) ? 'hot' : ''}" data-inbox-orders>
+      <span class="inbox-card-top">
+        <span class="inbox-card-title">Заказы</span>
+        <span class="inbox-count">${Number(orders.count) || 0}</span>
+      </span>
+      <span class="inbox-card-hint">${Number(orders.count) ? 'Ждут подтверждения' : 'Нет новых'}</span>
+      ${orderLines}
+    </button>
+
+    <div class="inbox-card ${Number(reservations.pending) ? 'hot' : ''}">
+      <span class="inbox-card-top">
+        <span class="inbox-card-title">Брони</span>
+        <span class="inbox-count">${reservationsCount}</span>
+      </span>
+      <span class="inbox-card-hint">Оплата: ${Number(reservations.pending) || 0} · активные: ${Number(reservations.active) || 0}</span>
+      ${reservationLines}
+    </div>
+
+    <div class="inbox-card">
+      <span class="inbox-card-top">
+        <span class="inbox-card-title">Отзывы</span>
+        <span class="inbox-count">${Number(reviews.count) || 0}</span>
+      </span>
+      <span class="inbox-card-hint">За 7 дней</span>
+      ${reviewLines}
+    </div>
+
+    <div class="inbox-card">
+      <span class="inbox-card-top">
+        <span class="inbox-card-title">Сообщения</span>
+        <span class="inbox-count">${Number(messages.count) || 0}</span>
+      </span>
+      <span class="inbox-card-hint">За 48 часов</span>
+      ${messageLines}
+    </div>
+
+    <div class="inbox-card inbox-card--wide ${Number(stock.count) ? 'hot' : ''}">
+      <span class="inbox-card-top">
+        <span class="inbox-card-title">Остатки</span>
+        <span class="inbox-count">${Number(stock.count) || 0}</span>
+      </span>
+      <span class="inbox-card-hint">1 шт. или меньше</span>
+      ${stockLines}
+    </div>
+  `;
+}
+
+async function loadManagerInbox() {
+  const grid = document.getElementById('inboxGrid');
+  if (!grid || !isManager) return;
+
+  if (!ORDERS_ENDPOINT) {
+    grid.innerHTML = '<div class="inbox-empty">Инбокс доступен менеджеру из Telegram.</div>';
+    return;
+  }
+
+  grid.innerHTML = '<div class="inbox-loading">Загружаем…</div>';
+
+  try {
+    const initData = encodeURIComponent(tg?.initData || '');
+    const response = await fetch(`${ORDERS_ENDPOINT}/inbox?initData=${initData}`, { cache: 'no-store' });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    renderManagerInbox(await response.json());
+  } catch (error) {
+    grid.innerHTML = '<div class="inbox-empty">Не удалось загрузить инбокс.</div>';
+  }
+}
+
+function renderHistory(actions) {
+  const body = document.getElementById('historyBody');
+  if (!body) return;
+
+  if (!actions.length) {
+    body.innerHTML = '<div class="analytics-empty"><div class="analytics-empty-icon">🧾</div><div class="analytics-empty-title">Пока пусто</div><p>Здесь появятся действия менеджеров: правки товаров, заказы, брони, отзывы и рассылки.</p></div>';
+    return;
+  }
+
+  body.innerHTML = `<div class="history-list">${actions.map(action => `
+    <div class="history-item">
+      <span class="history-dot history-dot--${escapeHtml(action.type || 'other')}" aria-hidden="true"></span>
+      <span class="history-info">
+        <span class="history-summary">${escapeHtml(action.summary || '')}</span>
+        <span class="history-meta">${escapeHtml(action.actor?.name || action.actor?.username || 'Менеджер')} · ${escapeHtml(inboxTime(action.at))}</span>
+      </span>
+    </div>`).join('')}</div>`;
+}
+
+async function loadHistory() {
+  const body = document.getElementById('historyBody');
+  if (!body || !isManager) return;
+
+  body.innerHTML = '<div class="analytics-loading">Загружаем историю…</div>';
+
+  try {
+    const initData = encodeURIComponent(tg?.initData || '');
+    const response = await fetch(`${ORDERS_ENDPOINT}/actions?initData=${initData}`, { cache: 'no-store' });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const data = await response.json();
+    renderHistory(Array.isArray(data?.actions) ? data.actions : []);
+  } catch (error) {
+    body.innerHTML = '<div class="analytics-empty"><div class="analytics-empty-icon">🔒</div><div class="analytics-empty-title">История недоступна</div><p>Откройте магазин через бота от имени менеджера.</p></div>';
+  }
+}
+
+function openHistory() {
+  if (!isManager) {
+    showToast('История доступна только менеджеру', 'error');
+    return;
+  }
+
+  openModal('historyModal');
+  playSound('tap');
+  triggerHaptic('selection');
+  loadHistory();
 }
 
 // ============================================================
@@ -6304,7 +6492,10 @@ function setView(view) {
   if (header) header.classList.remove('hidden');
 
   if (view === 'favorites') renderFavorites();
-  if (view === 'edit') renderEditList();
+  if (view === 'edit') {
+    renderEditList();
+    loadManagerInbox();
+  }
   if (view === 'home') renderResumeBanner();
   if (view === 'home' && productsLoaded) renderCatalog();
   renderRecent();
@@ -6656,6 +6847,25 @@ function bindEvents() {
   });
   document.getElementById('closeAnalytics')?.addEventListener('click', () => closeModal('analyticsModal'));
   document.getElementById('openAnalyticsBtn')?.addEventListener('click', openAnalytics);
+  document.getElementById('closeHistory')?.addEventListener('click', () => closeModal('historyModal'));
+  document.getElementById('openHistoryBtn')?.addEventListener('click', openHistory);
+  document.getElementById('inboxRefreshBtn')?.addEventListener('click', loadManagerInbox);
+  document.getElementById('inboxGrid')?.addEventListener('click', event => {
+    if (event.target.closest('[data-inbox-orders]')) {
+      openOrders();
+      return;
+    }
+
+    const stockButton = event.target.closest('[data-inbox-product]');
+    if (!stockButton) return;
+
+    const card = document.querySelector(`.edit-card[data-edit-id="${stockButton.dataset.inboxProduct}"]`);
+    if (!card) return;
+
+    card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    card.classList.add('inbox-flash');
+    setTimeout(() => card.classList.remove('inbox-flash'), 1600);
+  });
   document.getElementById('analyticsBody')?.addEventListener('click', event => {
     if (event.target.closest('[data-analytics-refresh]')) loadAnalytics();
   });

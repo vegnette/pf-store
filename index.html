@@ -541,7 +541,25 @@
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="20" x2="18" y2="10"></line><line x1="12" y1="20" x2="12" y2="4"></line><line x1="6" y1="20" x2="6" y2="14"></line></svg>
         Аналитика воронки
       </button>
+      <button type="button" class="edit-analytics-btn" id="openHistoryBtn">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v5h5"></path><path d="M3.05 13A9 9 0 1 0 6 5.3L3 8"></path><polyline points="12 7 12 12 15 15"></polyline></svg>
+        История действий
+      </button>
     </section>
+
+    <section class="manager-inbox" id="managerInbox">
+      <div class="inbox-head">
+        <div>
+          <div class="inbox-kicker">СЕЙЧАС</div>
+          <h2 class="inbox-title">ИНБОКС</h2>
+        </div>
+        <button type="button" class="inbox-refresh" id="inboxRefreshBtn">Обновить</button>
+      </div>
+      <div class="inbox-grid" id="inboxGrid">
+        <div class="inbox-loading">Загружаем…</div>
+      </div>
+    </section>
+
     <div class="edit-layout">
       <div class="edit-list" id="editList"></div>
       <aside class="edit-preview" id="editPreview" aria-label="Превью карточки товара"></aside>
@@ -632,8 +650,9 @@
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path><polyline points="9 22 9 12 15 12 15 22"></polyline></svg>
       <span>ГЛАВНАЯ</span>
     </button>
-    <button class="nav-item" id="navEditTab" hidden>
+    <button class="nav-item" id="navEditTab" hidden style="position: relative;">
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"></path><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z"></path></svg>
+      <span class="nav-badge" id="navEditBadge" hidden>0</span>
       <span>РЕДАКТИРОВАТЬ</span>
     </button>
     <button class="nav-item" id="navFavoritesTab" style="position: relative;">
@@ -830,6 +849,21 @@
       </div>
       <div class="analytics-body" id="analyticsBody">
         <div class="analytics-loading">Считаем воронку…</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal" id="historyModal" role="dialog" aria-modal="true" aria-labelledby="historyTitle">
+    <div class="modal-content analytics-modal">
+      <div class="modal-header analytics-header">
+        <div>
+          <h2 id="historyTitle">ИСТОРИЯ</h2>
+          <div class="analytics-subtitle">Действия менеджеров</div>
+        </div>
+        <button class="modal-close" id="closeHistory" aria-label="Закрыть историю">✕</button>
+      </div>
+      <div class="analytics-body" id="historyBody">
+        <div class="analytics-loading">Загружаем историю…</div>
       </div>
     </div>
   </div>
