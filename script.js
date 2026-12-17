@@ -42,7 +42,7 @@ const GIFT_LABELS = {
 
 const NO_PHOTO = './images/no-photo.svg';
 const SORT_MODES = ['popular', 'price-asc', 'price-desc', 'discount', 'new'];
-const MAX_PRODUCT_PHOTOS = 6;
+const MAX_PRODUCT_PHOTOS = 10;
 const MAX_VIDEO_UPLOAD_BYTES = 120 * 1024 * 1024;
 // Фиксированная предоплата за бронь — без процентов и комиссий.
 const RESERVATION_DEPOSIT_RUB = 100;
@@ -320,6 +320,25 @@ function formatStoreTime(date = new Date()) {
 function getProductImages(product) {
   const images = Array.isArray(product.images) ? product.images.filter(Boolean) : [];
   return images.length ? images : [NO_PHOTO];
+}
+
+function getProductColors(product) {
+  if (!Array.isArray(product?.colors)) return [];
+
+  const colors = [];
+  const seen = new Set();
+
+  product.colors.forEach(color => {
+    const hex = String(color?.hex || '').trim().toLowerCase();
+    if (!/^#[0-9a-f]{6}$/.test(hex)) return;
+    const name = String(color?.name || '').replace(/\s+/g, ' ').trim().slice(0, 40);
+    const key = `${hex}|${name}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    colors.push({ name, hex });
+  });
+
+  return colors.slice(0, 12);
 }
 
 // Плавный fallback для фото: WebP → JPEG → заглушка.
@@ -1200,6 +1219,12 @@ function applyProductOverrides() {
       product.gift = Object.hasOwn(GIFT_LABELS, override.gift) ? override.gift : '';
       product.gift_short = typeof override.gift_short === 'string' ? override.gift_short : '';
       product.gift_desc = typeof override.gift_desc === 'string' ? override.gift_desc : '';
+      changed = true;
+    }
+
+    if (Array.isArray(override.colors)) {
+      product.colors = getProductColors(override);
+      product.multiColor = Boolean(override.multiColor);
       changed = true;
     }
   });
@@ -3099,6 +3124,8 @@ function normalizeCustomProduct(item) {
   product.images = Array.isArray(item.images) ? item.images.filter(Boolean) : [];
   product.video = typeof item.video === 'string' ? item.video : '';
   product.videoPoster = typeof item.videoPoster === 'string' ? item.videoPoster : '';
+  product.colors = getProductColors(item);
+  product.multiColor = Boolean(item.multiColor);
   product.badges = Array.isArray(item.badges) ? item.badges : [];
   product.custom = true;
   return product;
@@ -3277,6 +3304,13 @@ function buildProductCard(product, options = {}) {
   const giftShort = product.gift_short
     ? String(product.gift_short).trim()
     : (product.gift_desc ? String(product.gift_desc).replace('🎁', '').trim() : '');
+  const colors = getProductColors(product);
+  const colorsHtml = colors.length
+    ? `<div class="card-colors" aria-label="Доступные цвета">${colors.map(color => `
+        <span class="color-dot" style="--dot: ${escapeHtml(color.hex)}"
+              title="${escapeHtml(color.name || color.hex)}"
+              aria-label="${escapeHtml(color.name || color.hex)}"></span>`).join('')}</div>`
+    : '';
 
   let stockHtml;
   if (isOutOfStock) {
@@ -3316,6 +3350,7 @@ function buildProductCard(product, options = {}) {
 
       <div class="card-body">
         <div class="card-title">${safeTitle}</div>
+        ${colorsHtml}
         <div class="card-price-block">
           <span class="card-price">${formatPrice(product.price)}</span>
           ${product.oldPrice && product.oldPrice > product.price ? `<span class="card-old-price">${formatPrice(product.oldPrice)}</span>` : ''}
@@ -4272,6 +4307,7 @@ function openProduct(id) {
 
   renderProductStock(product);
 
+  renderProductColors(product);
   renderProductGift(product);
 
   currentProductId = Number(product.id);
@@ -4820,7 +4856,8 @@ async function createProductFromForm(button) {
         desc,
         images: pendingProductPhotos,
         videoMediaId: pendingProductVideoMediaId,
-        videoPoster: pendingProductVideoPoster
+        videoPoster: pendingProductVideoPoster,
+        ...readColorEditor(form)
       })
     });
     const data = await response.json().catch(() => ({}));
@@ -4973,6 +5010,73 @@ function updateEditPreview(card) {
   editPreviewTimer = setTimeout(() => {
     renderEditPreview(readEditCardProduct(card, product));
   }, 120);
+}
+
+function colorRowHtml(color = {}) {
+  const hex = /^#[0-9a-f]{6}$/i.test(String(color.hex || ''))
+    ? String(color.hex).toLowerCase()
+    : '#000000';
+  const name = String(color.name || '').replace(/\s+/g, ' ').trim().slice(0, 40);
+
+  return `
+    <div class="edit-color-row" data-color-row>
+      <input type="color" class="edit-color-pick" data-color-hex value="${hex}" aria-label="Выбрать цвет">
+      <input type="text" class="edit-color-name" data-color-name maxlength="40"
+             value="${escapeHtml(name)}" placeholder="Название цвета (необязательно)">
+      <button type="button" class="edit-color-remove" data-color-remove aria-label="Убрать цвет">✕</button>
+    </div>`;
+}
+
+function colorEditorHtml(colors = [], multiColor = false) {
+  const list = getProductColors({ colors }).map(colorRowHtml).join('');
+
+  return `
+    <div class="edit-colors" data-colors-editor>
+      <div class="edit-colors-title">ЦВЕТА</div>
+      <label class="edit-colors-toggle">
+        <input type="checkbox" data-colors-multi ${multiColor ? 'checked' : ''}>
+        <span>РАЗНЫЕ ЦВЕТА?</span>
+      </label>
+      <div class="edit-colors-list" data-colors-list>${list}</div>
+      <button type="button" class="edit-color-add" data-color-add>＋ ДОБАВИТЬ ЦВЕТ</button>
+      <span class="edit-colors-hint">Выберите цвет (RGB) и при желании укажите название.</span>
+    </div>`;
+}
+
+function readColorEditor(scope) {
+  const editor = scope?.querySelector('[data-colors-editor]');
+  if (!editor) return { colors: [], multiColor: false };
+
+  const multiColor = Boolean(editor.querySelector('[data-colors-multi]')?.checked);
+  const colors = [];
+  const seen = new Set();
+
+  editor.querySelectorAll('[data-color-row]').forEach(row => {
+    const hex = String(row.querySelector('[data-color-hex]')?.value || '').toLowerCase();
+    if (!/^#[0-9a-f]{6}$/.test(hex)) return;
+    const name = String(row.querySelector('[data-color-name]')?.value || '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 40);
+    const key = `${hex}|${name}`;
+    if (seen.has(key) || colors.length >= 12) return;
+    seen.add(key);
+    colors.push({ name, hex });
+  });
+
+  return { colors, multiColor };
+}
+
+function addColorRow(editor) {
+  const list = editor?.querySelector('[data-colors-list]');
+  if (!list) return;
+
+  if (list.querySelectorAll('[data-color-row]').length >= 12) {
+    showToast('Максимум 12 цветов', 'error');
+    return;
+  }
+
+  list.insertAdjacentHTML('beforeend', colorRowHtml());
 }
 
 function editVideoBlockHtml(product) {
@@ -5175,6 +5279,8 @@ function renderEditList() {
         </select>
       </label>
 
+      ${colorEditorHtml([], false)}
+
       <label class="edit-field edit-field--wide">
         <span>ОПИСАНИЕ</span>
         <textarea rows="5" maxlength="4000" data-create-field="desc"
@@ -5269,6 +5375,8 @@ function renderEditList() {
           <span>ПОДАРОК</span>
           <select data-edit-field="gift">${giftSelect}</select>
         </label>
+
+        ${colorEditorHtml(getProductColors(product), Boolean(product.multiColor))}
 
         <label class="edit-field edit-field--wide">
           <span>ОПИСАНИЕ</span>
@@ -5448,6 +5556,7 @@ async function saveProductFromEditCard(button) {
     previousStock,
     images,
     gift,
+    ...readColorEditor(card),
     ...(videoMediaId ? { videoMediaId, videoPoster } : {}),
     ...(removeVideo ? { removeVideo: true } : {})
   });
@@ -5486,6 +5595,10 @@ async function saveProductFromEditCard(button) {
     product.gift_desc = typeof saved.gift_desc === 'string' ? saved.gift_desc : '';
   }
 
+  const editedColors = readColorEditor(card);
+  product.colors = Array.isArray(saved.colors) ? getProductColors(saved) : editedColors.colors;
+  product.multiColor = typeof saved.multiColor === 'boolean' ? saved.multiColor : editedColors.multiColor;
+
   // Новые фото теперь лежат в /media — подменяем тяжёлые data URL в превью.
   const imageNodes = card.querySelectorAll('[data-edit-image] img');
   product.images.forEach((src, index) => {
@@ -5507,7 +5620,9 @@ async function saveProductFromEditCard(button) {
       images: product.images,
       gift: product.gift || '',
       gift_short: product.gift_short || '',
-      gift_desc: product.gift_desc || ''
+      gift_desc: product.gift_desc || '',
+      colors: product.colors || [],
+      multiColor: Boolean(product.multiColor)
     };
 
     if (videoMediaId || removeVideo) {
@@ -5557,6 +5672,41 @@ async function saveProductFromEditCard(button) {
 }
 
 
+
+function renderProductColors(product) {
+  const el = document.getElementById('productColors');
+  if (!el) return;
+
+  const colors = getProductColors(product);
+  if (!colors.length) {
+    el.hidden = true;
+    el.innerHTML = '';
+    return;
+  }
+
+  el.hidden = false;
+  el.innerHTML = `
+    <span class="product-color-label">Цвет:</span>
+    <span class="product-color-dots">
+      ${colors.map((color, index) => `
+        <button type="button" class="product-color-dot ${index === 0 ? 'active' : ''}"
+                data-product-color="${index}"
+                style="--dot:${escapeHtml(color.hex)}"
+                title="${escapeHtml(color.name || color.hex)}"
+                aria-label="${escapeHtml(color.name || color.hex)}"></button>`).join('')}
+    </span>
+    <span class="product-color-name" id="productColorName">${escapeHtml(colors[0].name || '')}</span>`;
+
+  el.querySelectorAll('[data-product-color]').forEach(button => {
+    button.addEventListener('click', () => {
+      el.querySelectorAll('.product-color-dot').forEach(dot => dot.classList.remove('active'));
+      button.classList.add('active');
+      const color = colors[Number(button.dataset.productColor)];
+      const nameEl = el.querySelector('#productColorName');
+      if (nameEl) nameEl.textContent = color?.name || '';
+    });
+  });
+}
 
 function renderProductGift(product) {
   const giftEl = document.getElementById('productGift');
@@ -6626,6 +6776,18 @@ function bindEvents() {
       return;
     }
 
+    const colorAdd = event.target.closest('[data-color-add]');
+    if (colorAdd) {
+      addColorRow(colorAdd.closest('[data-colors-editor]'));
+      return;
+    }
+
+    const colorRemove = event.target.closest('[data-color-remove]');
+    if (colorRemove) {
+      colorRemove.closest('[data-color-row]')?.remove();
+      return;
+    }
+
     const removeEditPhoto = event.target.closest('[data-edit-image-remove]');
     if (removeEditPhoto) {
       removeEditPhoto.closest('[data-edit-image]')?.remove();
@@ -6674,6 +6836,18 @@ function bindEvents() {
     const videoInput = event.target.closest('[data-create-video-input]');
     if (videoInput) {
       handleCreateVideo(videoInput);
+      return;
+    }
+
+    const colorsMulti = event.target.closest('[data-colors-multi]');
+    if (colorsMulti) {
+      const editor = colorsMulti.closest('[data-colors-editor]');
+      const rows = editor ? [...editor.querySelectorAll('[data-color-row]')] : [];
+      if (colorsMulti.checked) {
+        if (!rows.length) addColorRow(editor);
+      } else if (rows.length > 1) {
+        rows.slice(1).forEach(row => row.remove());
+      }
       return;
     }
 

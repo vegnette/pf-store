@@ -80,7 +80,8 @@ const BASE_PRODUCT_CATEGORIES = {
 // Черновик отзыва живёт сутки: менеджер успевает выбрать товар.
 const PENDING_REVIEW_TTL_SECONDS = 24 * 60 * 60;
 const MAX_REVIEW_TEXT = 2000;
-const MAX_PRODUCT_IMAGES = 6;
+const MAX_PRODUCT_IMAGES = 10;
+const MAX_PRODUCT_COLORS = 12;
 const MAX_MEDIA_BYTES = 2.5 * 1024 * 1024;
 // KV хранит значение до 25 МБ, поэтому видео режем на части и отдаём
 // range-стримингом. Один кусок — не больше 8 МБ.
@@ -1034,6 +1035,27 @@ function mediaIdFromUrl(value) {
   } catch (error) {
     return null;
   }
+}
+
+// Цвета товара: [{ name, hex }]. Название необязательно.
+function parseProductColors(value) {
+  if (!Array.isArray(value)) return [];
+
+  const colors = [];
+  const seen = new Set();
+
+  for (const raw of value.slice(0, MAX_PRODUCT_COLORS)) {
+    const hex = String(raw?.hex || '').trim().toLowerCase();
+    if (!/^#[0-9a-f]{6}$/.test(hex)) continue;
+
+    const name = String(raw?.name || '').replace(/\s+/g, ' ').trim().slice(0, 40);
+    const key = `${hex}|${name}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    colors.push({ name, hex });
+  }
+
+  return colors;
 }
 
 function parseByteRange(header, total) {
@@ -3603,6 +3625,8 @@ export default {
       const category = PRODUCT_CATEGORIES.includes(body.category) ? body.category : 'accessories';
       const gift = Object.hasOwn(GIFT_LABELS, body.gift) ? body.gift : '';
       const giftText = gift ? `${GIFT_LABELS[gift]} в подарок` : '';
+      const colors = parseProductColors(body.colors);
+      const multiColor = Boolean(body.multiColor);
       const rawImages = Array.isArray(body.images) ? body.images.slice(0, MAX_PRODUCT_IMAGES) : [];
 
       if (title.length < 2) return json({ error: 'invalid_title' }, 400);
@@ -3717,6 +3741,8 @@ export default {
         images,
         video,
         videoPoster,
+        colors,
+        multiColor,
         badges: ['new'],
         gift,
         gift_short: giftText,
@@ -3866,6 +3892,9 @@ export default {
       }
 
       const gift = typeof body.gift === 'string' ? giftFields(body.gift) : null;
+      const colorsUpdate = (body.colors !== undefined || body.multiColor !== undefined)
+        ? { colors: parseProductColors(body.colors), multiColor: Boolean(body.multiColor) }
+        : null;
 
       if (custom) {
         const previousPrice = Number(custom.price) > 0 ? Number(custom.price) : price;
@@ -3886,6 +3915,7 @@ export default {
           updated.videoPoster = nextPoster;
         }
         if (gift) Object.assign(updated, gift);
+        if (colorsUpdate) Object.assign(updated, colorsUpdate);
 
         await env.ORDERS_KV.put(customKey(productId), JSON.stringify(updated));
         await env.ORDERS_KV.put(stockKey(productId), String(stock));
@@ -3913,6 +3943,7 @@ export default {
         if (nextImages) changes.push('фото');
         if (videoChanged) changes.push('видео');
         if (gift) changes.push('подарок');
+        if (colorsUpdate) changes.push('цвета');
 
         await logManagerAction(
           env,
@@ -3947,6 +3978,7 @@ export default {
         product.videoPoster = nextPoster;
       }
       if (gift) Object.assign(product, gift);
+      if (colorsUpdate) Object.assign(product, colorsUpdate);
 
       await env.ORDERS_KV.put(productKey(productId), JSON.stringify(product));
       await env.ORDERS_KV.put(stockKey(productId), String(stock));
@@ -3977,6 +4009,7 @@ export default {
       if (nextImages) changes.push('фото');
       if (videoChanged) changes.push('видео');
       if (gift) changes.push('подарок');
+      if (colorsUpdate) changes.push('цвета');
 
       await logManagerAction(
         env,

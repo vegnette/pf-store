@@ -76,20 +76,23 @@ Telegram присылает его только с заголовком `x-teleg
 - `GET /stock` — только наличие, оставлен для старых версий сайта.
 - `POST /` `{ type:'stock', productId, stock, title, price, initData }` — менеджер
   меняет наличие. Если `stock > 0`, всем подписчикам уходит сообщение.
-- `POST /` `{ type:'product', productId, title, price, oldPrice, stock, desc, category?, previousStock, images?, gift?, videoMediaId?, videoPoster?, removeVideo?, initData }` —
+- `POST /` `{ type:'product', productId, title, price, oldPrice, stock, desc, category?, previousStock, images?, gift?, colors?, multiColor?, videoMediaId?, videoPoster?, removeVideo?, initData }` —
   менеджер меняет название (2–120 символов, иначе `400 invalid_title`), цену,
   старую цену, наличие и описание. `images` — полный новый список фото
-  (старые ссылки или data URL новых, до 6); лишние файлы удаляются из KV.
-  `gift` — `''` / `case` / `cable` / `strap`. Видео заменяется через
+  (старые ссылки или data URL новых, до 10); лишние файлы удаляются из KV.
+  `gift` — `''` / `case` / `cable` / `strap`. `colors` — массив
+  `{name, hex}` (до 12, hex `#rrggbb`, название необязательно),
+  `multiColor` — включён ли режим «Разные цвета». Видео заменяется через
   `videoMediaId` (+ `videoPoster`) или удаляется `removeVideo: true`.
   Если товар вернулся
   в наличие (`previousStock <= 0`, новый `stock > 0`), подписчики получают сообщение.
   Если цена стала ниже прежней, покупателям с этим товаром в избранном уходит
   сообщение от бота; число доставленных — в `priceDropNotified`.
-- `POST /` `{ type:'product-create', title, price, oldPrice, stock, category, desc, gift?, images, video?, videoMediaId?, videoPoster?, initData }` —
+- `POST /` `{ type:'product-create', title, price, oldPrice, stock, category, desc, gift?, images, colors?, multiColor?, video?, videoMediaId?, videoPoster?, initData }` —
   только менеджер: создаёт новый товар из мини-приложения. `gift` — необязательный
   подарок: `case` (чехол), `cable` (провод) или `strap` (ремешок).
-  `images` — массив data URL (JPEG/PNG/WebP, до 6 штук, до 2,5 МБ каждая).
+  `images` — массив data URL (JPEG/PNG/WebP, до 10 штук, до 2,5 МБ каждая).
+  `colors`/`multiColor` — цвета товара (кружочки в карточке).
   Видео до 120 МБ сначала грузится кусками через `POST /media-upload`, а в
   товар передаётся `videoMediaId`; `videoPoster` — необязательный кадр-обложка
   (data URL JPEG, до 300 КБ). Старый вариант `video` (data URL до 20 МБ)
