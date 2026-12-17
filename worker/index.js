@@ -93,6 +93,108 @@ const MAX_VIDEO_POSTER_BYTES = 300 * 1024;
 const MAX_REVIEW_PHOTO_BYTES = 5 * 1024 * 1024;
 const MAX_REVIEW_RATING = 5;
 
+// Последний известный снимок витрины. Используется только если KV временно
+// недоступен (например, закончилась дневная квота чтения): сайт и мини-приложение
+// продолжают работать с этим снимком, а не получают 500 на /catalog и /overrides.
+const FALLBACK_STOCK = {
+  '1001': 1,
+  '1002': 3,
+  '1003': 2,
+  '1004': 2,
+  '1005': 4,
+  '1006': 2
+};
+const FALLBACK_HIDDEN = ['1', '2', '3', '4', '5'];
+const FALLBACK_MEDIA_BASE = 'https://pf-store-orders.vegnette.workers.dev/media/';
+const FALLBACK_CUSTOM_PRODUCTS = [
+  {
+    id: 1001,
+    category: 'headphones',
+    title: 'Airpods 5 ANC',
+    price: 1900,
+    oldPrice: 3000,
+    stock: 1,
+    desc: '',
+    badges: ['new'],
+    images: [
+      FALLBACK_MEDIA_BASE + 'efd4ab78-e9b0-409a-b1f5-07bdb87e8c53',
+      FALLBACK_MEDIA_BASE + 'b26bf8be-947f-4da1-b342-3b7b2061bdc7'
+    ]
+  },
+  {
+    id: 1002,
+    category: 'accessories',
+    title: 'JBL Flip 7',
+    price: 1600,
+    oldPrice: 2500,
+    stock: 3,
+    desc: '',
+    badges: ['new'],
+    images: [
+      FALLBACK_MEDIA_BASE + '7f4db6d5-f4d5-44dd-b1fd-dafd2c982143',
+      FALLBACK_MEDIA_BASE + '4e99cfbc-e24b-47b3-9618-5f647b2e5ade'
+    ]
+  },
+  {
+    id: 1003,
+    category: 'accessories',
+    title: 'Power Adapter 20W',
+    price: 600,
+    oldPrice: 1000,
+    stock: 2,
+    desc: '',
+    badges: ['new'],
+    images: [
+      FALLBACK_MEDIA_BASE + 'f473a50d-62f1-4574-99c1-a79de0d289ea',
+      FALLBACK_MEDIA_BASE + '8a3d78de-484e-47f7-9156-e8d8baaab155'
+    ]
+  },
+  {
+    id: 1004,
+    category: 'accessories',
+    title: 'Magsafe Charger',
+    price: 400,
+    oldPrice: 800,
+    stock: 2,
+    desc: '',
+    badges: ['new'],
+    images: [
+      FALLBACK_MEDIA_BASE + '59463b8e-5f1f-41e0-b049-238456c161fc',
+      FALLBACK_MEDIA_BASE + 'c3b77b72-5fb0-416a-be59-4a1fa7993379'
+    ]
+  },
+  {
+    id: 1005,
+    category: 'headphones',
+    title: 'Airpods Pro 3 ANC',
+    price: 1900,
+    oldPrice: 3000,
+    stock: 4,
+    desc: '',
+    badges: ['new'],
+    images: [
+      FALLBACK_MEDIA_BASE + '3a712626-a650-4544-944c-f4e4679005df'
+    ]
+  },
+  {
+    id: 1006,
+    category: 'headphones',
+    title: 'Samsung Buds 4 Pro',
+    price: 1200,
+    oldPrice: 2400,
+    stock: 2,
+    desc: '',
+    badges: ['new'],
+    images: [
+      FALLBACK_MEDIA_BASE + '36033850-c42f-41e8-b8d3-5ad21ac276e9'
+    ]
+  }
+];
+
+// Публичные JSON-ответы витрины кешируем на edge, чтобы опрос из приложения
+// и заходы покупателей не жгли квоту KV на каждый запрос.
+const STOREFRONT_CACHE_TTL_SECONDS = 120;
+
 // Напоминание о корзине: не раньше часа и не чаще раза в сутки.
 const CART_REMINDER_AFTER_MS = 60 * 60 * 1000;
 const CART_REMINDER_COOLDOWN_MS = 24 * 60 * 60 * 1000;
@@ -169,6 +271,110 @@ function json(data, status = 200) {
       'Cache-Control': 'no-store'
     }
   });
+}
+
+function storefrontCacheKey(request) {
+  const url = new URL(request.url);
+  return new Request(url.origin + url.pathname, { method: 'GET' });
+}
+
+async function purgeStorefrontCache(origin) {
+  const cache = typeof caches !== 'undefined' ? caches.default : null;
+  if (!cache) return;
+
+  await Promise.all(
+    ['/catalog', '/overrides', '/stock'].map(path =>
+      cache.delete(new Request(origin + path, { method: 'GET' })).catch(() => {})
+    )
+  );
+}
+
+function storefrontHeaders(maxAge = STOREFRONT_CACHE_TTL_SECONDS) {
+  return {
+    ...CORS,
+    'Content-Type': 'application/json; charset=utf-8',
+    // Браузер всегда проверяет свежесть, а edge-кеш держит ответ maxAge секунд.
+    'Cache-Control': `public, max-age=0, s-maxage=${maxAge}`
+  };
+}
+
+function fallbackStorefront() {
+  const catalog = FALLBACK_CUSTOM_PRODUCTS.map(product => ({
+    ...product,
+    stock: Number.isFinite(Number(FALLBACK_STOCK[String(product.id)]))
+      ? Number(FALLBACK_STOCK[String(product.id)])
+      : Number(product.stock) || 0
+  })).sort((a, b) => Number(a.id) - Number(b.id));
+
+  return {
+    '/catalog': { products: catalog },
+    '/overrides': { stock: { ...FALLBACK_STOCK }, products: {}, hidden: [...FALLBACK_HIDDEN] },
+    '/stock': { stock: { ...FALLBACK_STOCK } }
+  };
+}
+
+// Собираем витрину один раз: /catalog, /overrides и /stock делят одни и те же
+// чтения KV и один edge-кеш. Так опрос сайта и мини-приложения не умножает
+// расход дневной квоты KV.
+async function computeStorefront(env) {
+  try {
+    const stock = await getStockOverrides(env);
+    const [custom, products, hidden] = await Promise.all([
+      getCustomProducts(env, stock),
+      getProductOverrides(env),
+      getHiddenProducts(env)
+    ]);
+    custom.sort((a, b) => Number(a.id) - Number(b.id));
+
+    return {
+      '/catalog': { products: custom },
+      '/overrides': { stock, products, hidden },
+      '/stock': { stock }
+    };
+  } catch (error) {
+    console.warn('storefront_fallback', String(error?.message || error));
+    return fallbackStorefront();
+  }
+}
+
+// Публичные ответы витрины (/catalog, /overrides, /stock) отдаём из edge-кеша.
+// ?fresh=1 — принудительно обновить и перезаписать кеш (кнопка «Обновить»).
+async function serveStorefront(request, ctx, env) {
+  const url = new URL(request.url);
+  const kind = url.pathname;
+  const cache = typeof caches !== 'undefined' ? caches.default : null;
+  const bypass = url.searchParams.get('fresh') === '1';
+  const key = storefrontCacheKey(request);
+
+  if (cache && !bypass) {
+    try {
+      const hit = await cache.match(key);
+      if (hit) return hit;
+    } catch (error) {
+      // кеш недоступен — читаем KV
+    }
+  }
+
+  const payloads = await computeStorefront(env);
+  const headers = storefrontHeaders();
+  const response = new Response(JSON.stringify(payloads[kind] || {}), {
+    status: 200,
+    headers
+  });
+
+  if (cache) {
+    const puts = ['/catalog', '/overrides', '/stock'].map(path => {
+      const res = path === kind
+        ? response.clone()
+        : new Response(JSON.stringify(payloads[path]), { status: 200, headers });
+      return cache.put(new Request(url.origin + path, { method: 'GET' }), res).catch(() => {});
+    });
+    const all = Promise.all(puts);
+    if (typeof ctx?.waitUntil === 'function') ctx.waitUntil(all);
+    else await all;
+  }
+
+  return response;
 }
 
 function timingSafeEqual(a, b) {
@@ -607,27 +813,42 @@ function productKey(productId) {
 }
 
 async function getStockOverrides(env) {
-  const list = await env.ORDERS_KV.list({ prefix: 'stock:' });
-  const values = await Promise.all(
-    list.keys.map(async key => [key.name.slice(6), Number(await env.ORDERS_KV.get(key.name))])
-  );
+  try {
+    const list = await env.ORDERS_KV.list({ prefix: 'stock:' });
+    const values = await Promise.all(
+      list.keys.map(async key => [key.name.slice(6), Number(await env.ORDERS_KV.get(key.name))])
+    );
 
-  return Object.fromEntries(values.filter(([, value]) => Number.isFinite(value)));
+    return Object.fromEntries(values.filter(([, value]) => Number.isFinite(value)));
+  } catch (error) {
+    console.warn('stock_overrides_fallback', String(error?.message || error));
+    return { ...FALLBACK_STOCK };
+  }
 }
 
 async function getProductOverrides(env) {
-  const list = await env.ORDERS_KV.list({ prefix: 'product:' });
-  const values = await Promise.all(
-    list.keys.map(async key => [key.name.slice(8), await env.ORDERS_KV.get(key.name, 'json')])
-  );
+  try {
+    const list = await env.ORDERS_KV.list({ prefix: 'product:' });
+    const values = await Promise.all(
+      list.keys.map(async key => [key.name.slice(8), await env.ORDERS_KV.get(key.name, 'json')])
+    );
 
-  return Object.fromEntries(values.filter(([, value]) => value && typeof value === 'object'));
+    return Object.fromEntries(values.filter(([, value]) => value && typeof value === 'object'));
+  } catch (error) {
+    console.warn('product_overrides_fallback', String(error?.message || error));
+    return {};
+  }
 }
 
 // Скрытые базовые товары из products.json: hidden:<id>.
 async function getHiddenProducts(env) {
-  const list = await env.ORDERS_KV.list({ prefix: 'hidden:' });
-  return list.keys.map(key => key.name.slice(7));
+  try {
+    const list = await env.ORDERS_KV.list({ prefix: 'hidden:' });
+    return list.keys.map(key => key.name.slice(7));
+  } catch (error) {
+    console.warn('hidden_products_fallback', String(error?.message || error));
+    return [...FALLBACK_HIDDEN];
+  }
 }
 
 // --- ТОВАРЫ, ДОБАВЛЕННЫЕ МЕНЕДЖЕРОМ, И ФОТО В KV ---
@@ -742,21 +963,35 @@ function giftFields(value) {
 
 // Полный список товаров, созданных из мини-приложения. Наличие берём из
 // stock:<id>, чтобы правки в панели применялись и к ним.
-async function getCustomProducts(env) {
-  const list = await env.ORDERS_KV.list({ prefix: 'custom:' });
-  const items = await Promise.all(list.keys.map(async key => {
-    const product = await env.ORDERS_KV.get(key.name, 'json');
-    if (!product || typeof product !== 'object') return null;
+async function getCustomProducts(env, stockOverrides = null) {
+  try {
+    const stockMap = stockOverrides || await getStockOverrides(env);
+    const list = await env.ORDERS_KV.list({ prefix: 'custom:' });
+    const items = await Promise.all(list.keys.map(async key => {
+      const product = await env.ORDERS_KV.get(key.name, 'json');
+      if (!product || typeof product !== 'object') return null;
 
-    const stockRaw = await env.ORDERS_KV.get(stockKey(product.id));
-    const stock = Number(stockRaw);
-    return {
+      // Наличие берём из общего снимка stock:<id>. Если ключа нет — 0,
+      // как и раньше при чтении отдельного stock:<id>.
+      const id = String(product.id);
+      const hasStock = Object.prototype.hasOwnProperty.call(stockMap, id);
+      const stock = hasStock ? Number(stockMap[id]) : 0;
+      return {
+        ...product,
+        stock: Number.isFinite(stock) ? stock : Number(product.stock) || 0
+      };
+    }));
+
+    return items.filter(Boolean);
+  } catch (error) {
+    console.warn('custom_products_fallback', String(error?.message || error));
+    return FALLBACK_CUSTOM_PRODUCTS.map(product => ({
       ...product,
-      stock: Number.isFinite(stock) ? stock : Number(product.stock) || 0
-    };
-  }));
-
-  return items.filter(Boolean);
+      stock: Number.isFinite(Number(FALLBACK_STOCK[String(product.id)]))
+        ? Number(FALLBACK_STOCK[String(product.id)])
+        : Number(product.stock) || 0
+    }));
+  }
 }
 
 // Новые товары получают ID от 1001, чтобы не пересекаться с базовым
@@ -1190,7 +1425,30 @@ async function serveMedia(request, env, ctx, mediaId) {
     return new Response('Not found', { status: 404, headers: CORS });
   }
 
-  const stored = await env.ORDERS_KV.getWithMetadata(mediaKey(mediaId), 'arrayBuffer');
+  const rangeHeader = request.headers.get('range') || '';
+  const cacheKey = new Request(new URL(request.url).toString(), { method: 'GET' });
+  const cache = typeof caches !== 'undefined' ? caches.default : null;
+  const cacheable = !rangeHeader;
+
+  // Сначала смотрим edge-кеш: фото неизменяемые, поэтому повторные показы
+  // не должны читать KV и тратить дневную квоту.
+  if (cache && cacheable) {
+    try {
+      const hit = await cache.match(cacheKey);
+      if (hit) return hit;
+    } catch (error) {
+      // кеш недоступен — читаем KV
+    }
+  }
+
+  let stored = null;
+  try {
+    stored = await env.ORDERS_KV.getWithMetadata(mediaKey(mediaId), 'arrayBuffer');
+  } catch (error) {
+    console.warn('media_kv_unavailable', mediaId, String(error?.message || error));
+    return new Response('Not found', { status: 404, headers: { ...CORS, 'Cache-Control': 'no-store' } });
+  }
+
   if (!stored?.value && !stored?.metadata) {
     return new Response('Not found', { status: 404, headers: CORS });
   }
@@ -1201,20 +1459,6 @@ async function serveMedia(request, env, ctx, mediaId) {
       return new Response('Not found', { status: 404, headers: CORS });
     }
     return serveChunkedMedia(request, env, ctx, mediaId, stored.metadata);
-  }
-
-  const rangeHeader = request.headers.get('range') || '';
-  const cacheKey = new Request(new URL(request.url).toString(), { method: 'GET' });
-  const cache = typeof caches !== 'undefined' ? caches.default : null;
-  const cacheable = !rangeHeader;
-
-  if (cache && cacheable) {
-    try {
-      const hit = await cache.match(cacheKey);
-      if (hit) return hit;
-    } catch (error) {
-      // кеш недоступен — просто читаем KV
-    }
   }
 
   const bytes = stored?.value;
@@ -3268,10 +3512,10 @@ export default {
       return json({ ok: true, index, complete, chunks: total });
     }
 
-    // Публичные ручные правки: наличие, цена и описание товаров.
-    if ((url.pathname === '/stock' || url.pathname === '/overrides') && request.method === 'GET') {      const stock = await getStockOverrides(env);
-      if (url.pathname === '/stock') return json({ stock });
-      return json({ stock, products: await getProductOverrides(env), hidden: await getHiddenProducts(env) });
+    // Публичные ручные правки и каталог: наличие, цена, описание, скрытые и
+    // созданные менеджером товары. Все три ответа собираются из одного снимка.
+    if ((url.pathname === '/stock' || url.pathname === '/overrides' || url.pathname === '/catalog') && request.method === 'GET') {
+      return serveStorefront(request, ctx, env);
     }
 
     // Ручной запуск дневного отчёта (ключ задаётся секретом REPORT_KEY).
@@ -3280,13 +3524,6 @@ export default {
       if (!env.REPORT_KEY || key !== env.REPORT_KEY) return json({ error: 'forbidden' }, 403);
       await sendDailyReport(env);
       return json({ ok: true });
-    }
-
-    // Каталог товаров, созданных менеджером. Публичный, как и products.json.
-    if (url.pathname === '/catalog' && request.method === 'GET') {
-      const custom = await getCustomProducts(env);
-      custom.sort((a, b) => Number(a.id) - Number(b.id));
-      return json({ products: custom });
     }
 
     // Публичные отзывы по товару. В магазине показываем только отзывы,
@@ -3610,6 +3847,8 @@ export default {
         `Наличие «${String(body.title || `Товар ${productId}`)}»: ${previousStockValue ?? '—'} → ${stock}`
       );
 
+      await purgeStorefrontCache(url.origin);
+
       return json({ stock, notified });
     }
 
@@ -3766,6 +4005,7 @@ export default {
       else await broadcast;
 
       await logManagerAction(env, user, 'product', `Добавил товар «${title}» — ${formatMoney(price)}`);
+      await purgeStorefrontCache(url.origin);
 
       return json({ product });
     }
@@ -3794,6 +4034,7 @@ export default {
           'product',
           `Убрал базовый товар «${BASE_PRODUCT_TITLES[productId] || `#${productId}`}» с витрины`
         );
+        await purgeStorefrontCache(url.origin);
         return json({ ok: true, hidden: true });
       }
 
@@ -3816,6 +4057,7 @@ export default {
       await deleteProductReviews(env, productId);
 
       await logManagerAction(env, user, 'product', `Удалил товар «${custom.title || `#${productId}`}» навсегда`);
+      await purgeStorefrontCache(url.origin);
 
       return json({ ok: true });
     }
@@ -4017,6 +4259,8 @@ export default {
         'product',
         `Изменил «${title}»${changes.length ? `: ${changes.join(', ')}` : ''}`
       );
+
+      await purgeStorefrontCache(url.origin);
 
       return json({ product: { ...product, stock }, notified, priceDropNotified });
     }
