@@ -194,6 +194,12 @@ const FALLBACK_CUSTOM_PRODUCTS = [
 // Публичные JSON-ответы витрины кешируем на edge, чтобы опрос из приложения
 // и заходы покупателей не жгли квоту KV на каждый запрос.
 const STOREFRONT_CACHE_TTL_SECONDS = 120;
+const STOREFRONT_PATHS = ['/catalog', '/overrides', '/stock', '/kits'];
+
+// Комплекты — не отдельный склад, а набор товаров из каталога.
+// ID начинаются с 2001, чтобы не пересекаться с товарами менеджера (1001+).
+const KIT_ID_START = 2001;
+const MAX_KIT_COMPONENTS = 20;
 
 // Напоминание о корзине: не раньше часа и не чаще раза в сутки.
 const CART_REMINDER_AFTER_MS = 60 * 60 * 1000;
@@ -283,7 +289,7 @@ async function purgeStorefrontCache(origin) {
   if (!cache) return;
 
   await Promise.all(
-    ['/catalog', '/overrides', '/stock'].map(path =>
+    STOREFRONT_PATHS.map(path =>
       cache.delete(new Request(origin + path, { method: 'GET' })).catch(() => {})
     )
   );
@@ -309,27 +315,41 @@ function fallbackStorefront() {
   return {
     '/catalog': { products: catalog },
     '/overrides': { stock: { ...FALLBACK_STOCK }, products: {}, hidden: [...FALLBACK_HIDDEN] },
-    '/stock': { stock: { ...FALLBACK_STOCK } }
+    '/stock': { stock: { ...FALLBACK_STOCK } },
+    '/kits': { kits: [] }
   };
 }
 
-// Собираем витрину один раз: /catalog, /overrides и /stock делят одни и те же
-// чтения KV и один edge-кеш. Так опрос сайта и мини-приложения не умножает
-// расход дневной квоты KV.
+// Собираем витрину один раз: /catalog, /overrides, /stock и /kits делят одни
+// и те же чтения KV и один edge-кеш. Так опрос сайта и мини-приложения не
+// умножает расход дневной квоты KV.
 async function computeStorefront(env) {
   try {
     const stock = await getStockOverrides(env);
-    const [custom, products, hidden] = await Promise.all([
+    const [custom, products, hidden, kitRecords] = await Promise.all([
       getCustomProducts(env, stock),
       getProductOverrides(env),
-      getHiddenProducts(env)
+      getHiddenProducts(env),
+      getKitRecords(env)
     ]);
     custom.sort((a, b) => Number(a.id) - Number(b.id));
+
+    // Комплекты собираем из уже видимых товаров: наличие — минимум по составу,
+    // отдельного stock:<kitId> у них нет.
+    const componentLookup = buildComponentLookup({
+      stock,
+      custom,
+      productOverrides: products,
+      hidden
+    });
+    const kits = resolveKits(kitRecords, componentLookup)
+      .sort((a, b) => Number(a.id) - Number(b.id));
 
     return {
       '/catalog': { products: custom },
       '/overrides': { stock, products, hidden },
-      '/stock': { stock }
+      '/stock': { stock },
+      '/kits': { kits }
     };
   } catch (error) {
     console.warn('storefront_fallback', String(error?.message || error));
@@ -363,10 +383,10 @@ async function serveStorefront(request, ctx, env) {
   });
 
   if (cache) {
-    const puts = ['/catalog', '/overrides', '/stock'].map(path => {
+    const puts = STOREFRONT_PATHS.map(path => {
       const res = path === kind
         ? response.clone()
-        : new Response(JSON.stringify(payloads[path]), { status: 200, headers });
+        : new Response(JSON.stringify(payloads[path] || {}), { status: 200, headers });
       return cache.put(new Request(url.origin + path, { method: 'GET' }), res).catch(() => {});
     });
     const all = Promise.all(puts);
@@ -769,9 +789,29 @@ async function notifyManager(env, order) {
 
   const lines = [
     `🛒 Новый заказ ${order.id}`,
-    `Сумма: ${formatMoney(order.total)}`,
-    ...order.items.map(item => `• ${item.title} × ${item.qty}`)
+    `Сумма: ${formatMoney(order.total)}`
   ];
+
+  for (const item of order.items) {
+    let line = `• ${item.title} × ${item.qty}`;
+    // Для комплекта сразу показываем состав: кладовщику не придётся искать его вручную.
+    if (Number(item.id) >= KIT_ID_START) {
+      const kit = await env.ORDERS_KV.get(kitKey(String(item.id)), 'json');
+      if (kit) {
+        const parts = [];
+        for (const component of (Array.isArray(kit.components) ? kit.components : [])) {
+          const componentId = String(component?.productId ?? '').trim();
+          if (!/^\d{1,12}$/.test(componentId)) continue;
+          let name = BASE_PRODUCT_TITLES[componentId] || `#${componentId}`;
+          const custom = await env.ORDERS_KV.get(customKey(componentId), 'json');
+          if (custom?.title) name = String(custom.title);
+          parts.push(`${name} × ${Math.max(1, Math.round(Number(component?.qty) || 1))}`);
+        }
+        if (parts.length) line += `\n   └ ${parts.join(' + ')}`;
+      }
+    }
+    lines.push(line);
+  }
 
   if (order.user?.first_name) {
     lines.push(`Покупатель: ${order.user.first_name}${order.user.username ? ` (@${order.user.username})` : ''}`);
@@ -996,16 +1036,312 @@ async function getCustomProducts(env, stockOverrides = null) {
 
 // Новые товары получают ID от 1001, чтобы не пересекаться с базовым
 // каталогом (1–5) и будущими товарами из products.json.
+// Комплекты (kit:) тоже учитываем, чтобы ID не совпали в корзине.
 async function nextCustomId(env) {
-  const list = await env.ORDERS_KV.list({ prefix: 'custom:' });
+  const [customList, kitList] = await Promise.all([
+    env.ORDERS_KV.list({ prefix: 'custom:' }),
+    env.ORDERS_KV.list({ prefix: 'kit:' })
+  ]);
   let max = 1000;
 
-  list.keys.forEach(key => {
+  customList.keys.forEach(key => {
+    const id = Number(key.name.slice(7));
+    if (Number.isFinite(id) && id > max) max = id;
+  });
+  kitList.keys.forEach(key => {
+    const id = Number(key.name.slice(4));
+    if (Number.isFinite(id) && id > max) max = id;
+  });
+
+  return max + 1;
+}
+
+// --- КОМПЛЕКТЫ (наборы из существующих товаров) ---
+// Комплект не хранит собственный остаток и не попадает в /catalog: он живёт
+// в kit:<id>, а наличие и цена считаются по составу. Поэтому склад/закупка
+// (zakup) видят только реальные товары и не задваивают стоимость.
+
+function kitKey(kitId) {
+  return `kit:${kitId}`;
+}
+
+async function getKitRecords(env) {
+  try {
+    const list = await env.ORDERS_KV.list({ prefix: 'kit:' });
+    const items = await Promise.all(list.keys.map(key => env.ORDERS_KV.get(key.name, 'json')));
+    return items.filter(item => item && typeof item === 'object' && item.id != null);
+  } catch (error) {
+    console.warn('kits_fallback', String(error?.message || error));
+    return [];
+  }
+}
+
+async function nextKitId(env) {
+  const [kitList, customList] = await Promise.all([
+    env.ORDERS_KV.list({ prefix: 'kit:' }),
+    env.ORDERS_KV.list({ prefix: 'custom:' })
+  ]);
+  let max = KIT_ID_START - 1;
+
+  kitList.keys.forEach(key => {
+    const id = Number(key.name.slice(4));
+    if (Number.isFinite(id) && id > max) max = id;
+  });
+  customList.keys.forEach(key => {
     const id = Number(key.name.slice(7));
     if (Number.isFinite(id) && id > max) max = id;
   });
 
   return max + 1;
+}
+
+// Состав комплекта из запроса: только числовые ID товаров и количество 1–99.
+function normalizeKitComponents(raw) {
+  const items = Array.isArray(raw) ? raw.slice(0, MAX_KIT_COMPONENTS * 2) : [];
+  const byId = new Map();
+
+  for (const item of items) {
+    const productId = String(item?.productId ?? item?.id ?? '').trim();
+    if (!/^\d{1,12}$/.test(productId)) return { error: 'invalid_component' };
+    const qty = Math.round(Number(item?.qty));
+    if (!Number.isFinite(qty) || qty < 1 || qty > 99) return { error: 'invalid_component' };
+    byId.set(productId, Math.min(99, (Number(byId.get(productId)) || 0) + qty));
+  }
+
+  if (!byId.size) return { error: 'components_required' };
+  if (byId.size > MAX_KIT_COMPONENTS) return { error: 'too_many_components' };
+
+  return {
+    components: [...byId.entries()].map(([productId, qty]) => ({ productId, qty }))
+  };
+}
+
+// Снимок видимых товаров для проверки состава и расчёта наличия комплектов.
+// Правила те же, что на витрине: скрытые не участвуют, цена правки — только > 0,
+// название правки — только непустое, наличие — только числовое.
+function buildComponentLookup({
+  stock = {},
+  custom = [],
+  productOverrides = {},
+  hidden = []
+} = {}) {
+  const stockMap = stock && typeof stock === 'object' ? stock : {};
+  const overrides = productOverrides && typeof productOverrides === 'object' ? productOverrides : {};
+  const hiddenSet = new Set((Array.isArray(hidden) ? hidden : []).map(String));
+  const map = new Map();
+
+  Object.entries(BASE_PRODUCT_TITLES).forEach(([id, fallbackTitle]) => {
+    const key = String(id);
+    const override = overrides[key] && typeof overrides[key] === 'object' ? overrides[key] : {};
+    const overridePrice = Number(override.price);
+    const overrideTitle = typeof override.title === 'string' ? override.title.trim() : '';
+    const hasStock = Object.prototype.hasOwnProperty.call(stockMap, key);
+    const stockNum = hasStock ? Number(stockMap[key]) : NaN;
+    const images = Array.isArray(override.images) ? override.images.filter(Boolean) : [];
+
+    map.set(key, {
+      id: key,
+      title: overrideTitle || String(fallbackTitle || `Товар #${key}`),
+      price: Number.isFinite(overridePrice) && overridePrice > 0
+        ? overridePrice
+        : Number(BASE_PRICES[key]) || 0,
+      category: BASE_PRODUCT_CATEGORIES[key] || 'accessories',
+      stock: Number.isFinite(stockNum) ? stockNum : 0,
+      image: images.length ? String(images[0]) : '',
+      hidden: hiddenSet.has(key),
+      base: true
+    });
+  });
+
+  (Array.isArray(custom) ? custom : []).forEach(product => {
+    if (!product || product.id == null || product.kit) return;
+    const key = String(product.id);
+    const override = overrides[key] && typeof overrides[key] === 'object' ? overrides[key] : {};
+    const overridePrice = Number(override.price);
+    const overrideTitle = typeof override.title === 'string' ? override.title.trim() : '';
+    const hasStock = Object.prototype.hasOwnProperty.call(stockMap, key);
+    const stockNum = hasStock ? Number(stockMap[key]) : NaN;
+    const overrideImages = Array.isArray(override.images) ? override.images.filter(Boolean) : [];
+    const ownImages = Array.isArray(product.images) ? product.images.filter(Boolean) : [];
+
+    map.set(key, {
+      id: key,
+      title: overrideTitle || String(product.title || `Товар #${key}`),
+      price: Number.isFinite(overridePrice) && overridePrice > 0
+        ? overridePrice
+        : Number(product.price) || 0,
+      category: String(product.category || 'accessories'),
+      stock: Number.isFinite(stockNum) ? stockNum : Number(product.stock) || 0,
+      image: overrideImages.length ? String(overrideImages[0]) : (ownImages.length ? String(ownImages[0]) : ''),
+      hidden: hiddenSet.has(key),
+      base: false
+    });
+  });
+
+  return map;
+}
+
+// Собираем снимок товаров для проверки состава комплекта из KV.
+async function loadComponentLookup(env) {
+  const stock = await getStockOverrides(env);
+  const [custom, products, hidden] = await Promise.all([
+    getCustomProducts(env, stock),
+    getProductOverrides(env),
+    getHiddenProducts(env)
+  ]);
+  return buildComponentLookup({ stock, custom, productOverrides: products, hidden });
+}
+
+// Превращаем записи kit:<id> в товароподобные карточки с остатком по составу.
+// Комплект с удалённым/скрытым товаром помечаем invalid: на витрину он не
+// попадает, но менеджер видит его в панели и может починить или удалить.
+function resolveKits(records, lookup) {
+  return (Array.isArray(records) ? records : [])
+    .filter(kit => kit && typeof kit === 'object' && kit.id != null)
+    .map(kit => {
+      const rawComponents = Array.isArray(kit.components) ? kit.components : [];
+      const components = [];
+      let available = Infinity;
+      let invalid = false;
+
+      rawComponents.forEach(raw => {
+        const productId = String(raw?.productId ?? raw?.id ?? '').trim();
+        if (!/^\d{1,12}$/.test(productId)) {
+          invalid = true;
+          return;
+        }
+        const qty = Math.max(1, Math.min(99, Math.round(Number(raw?.qty) || 1)));
+        const info = lookup.get(productId);
+
+        if (!info || info.hidden) {
+          invalid = true;
+          components.push({
+            productId,
+            qty,
+            title: String(raw?.title || `Товар #${productId}`),
+            price: Number(raw?.price) || 0,
+            stock: 0,
+            image: String(raw?.image || ''),
+            category: String(raw?.category || ''),
+            available: false
+          });
+          return;
+        }
+
+        const stock = Math.max(0, Math.floor(Number(info.stock) || 0));
+        available = Math.min(available, Math.floor(stock / qty));
+        components.push({
+          productId,
+          qty,
+          title: info.title,
+          price: info.price,
+          stock,
+          image: info.image,
+          category: info.category,
+          available: true
+        });
+      });
+
+      if (!components.length) invalid = true;
+
+      const ownImages = (Array.isArray(kit.images) ? kit.images : [])
+        .map(src => String(src || '').trim())
+        .filter(Boolean);
+      const fallbackImage = components.find(component => component.image)?.image || '';
+      const images = ownImages.length ? ownImages : (fallbackImage ? [fallbackImage] : []);
+      const stock = invalid ? 0 : Math.max(0, Math.min(999, available === Infinity ? 0 : available));
+      const badges = Array.isArray(kit.badges)
+        ? kit.badges.filter(badge => badge === 'new' || badge === 'hit')
+        : [];
+
+      return {
+        ...kit,
+        id: Number.isFinite(Number(kit.id)) ? Number(kit.id) : kit.id,
+        title: String(kit.title || 'Комплект'),
+        price: Number(kit.price) || 0,
+        oldPrice: Number(kit.oldPrice) || 0,
+        desc: String(kit.desc || ''),
+        category: PRODUCT_CATEGORIES.includes(kit.category) ? kit.category : 'accessories',
+        images,
+        ownImages,
+        badges,
+        components,
+        stock,
+        custom: true,
+        kit: true,
+        invalid
+      };
+    });
+}
+
+// Фото комплекта: необязательны. Загруженные в KV ID запоминаем в mediaIds,
+// чтобы при удалении комплекта не тронуть фото товаров, которые он использует.
+// Сначала проверяем все файлы, и только потом пишем в KV — без «сирот».
+async function prepareKitImages(env, rawImages, origin) {
+  const items = Array.isArray(rawImages)
+    ? rawImages.map(value => String(value || '').trim()).filter(Boolean).slice(0, MAX_PRODUCT_IMAGES)
+    : [];
+  const prepared = [];
+
+  for (const value of items) {
+    if (/^data:image\//i.test(value)) {
+      let bytes;
+      try {
+        bytes = base64ToBytes(value);
+      } catch (error) {
+        return { error: 'invalid_image' };
+      }
+
+      const contentType = detectImageMime(bytes);
+      if (!contentType) return { error: 'invalid_image' };
+      if (bytes.length > MAX_MEDIA_BYTES) return { error: 'image_too_large' };
+      prepared.push({ bytes, contentType });
+    } else if (value.length <= 600 && /^(https?:\/\/|\/|\.\/)/i.test(value)) {
+      prepared.push({ url: value });
+    } else {
+      return { error: 'invalid_image' };
+    }
+  }
+
+  const images = [];
+  const uploadedIds = [];
+
+  for (const item of prepared) {
+    if (item.url) {
+      images.push(item.url);
+      continue;
+    }
+    const mediaId = crypto.randomUUID();
+    await env.ORDERS_KV.put(mediaKey(mediaId), item.bytes, { metadata: { contentType: item.contentType } });
+    images.push(`${origin}/media/${mediaId}`);
+    uploadedIds.push(mediaId);
+  }
+
+  return { images, uploadedIds };
+}
+
+function normalizeKitBadges(raw) {
+  const list = Array.isArray(raw) ? raw : [];
+  return [...new Set(list.filter(badge => badge === 'new' || badge === 'hit'))];
+}
+
+// Проверяем состав по тем же видимым товарам, из которых собирается витрина.
+// Комплекты и скрытые/удалённые товары в состав не пускаем.
+function validateKitComponents(components, lookup) {
+  for (const component of components) {
+    const info = lookup.get(String(component.productId));
+    if (!info) return { error: 'component_missing', productId: String(component.productId) };
+    if (info.hidden) return { error: 'component_hidden', productId: String(component.productId) };
+  }
+  return null;
+}
+
+function firstComponentImage(components, lookup) {
+  for (const component of components) {
+    const image = lookup.get(String(component.productId))?.image;
+    if (image) return String(image);
+  }
+  return '';
 }
 
 // --- ОТЗЫВЫ ---
@@ -1646,6 +1982,18 @@ async function buildProductCatalogMap(env) {
       title: String(overrides[id]?.title || product.title || 'Товар'),
       price,
       category: String(product.category || '')
+    });
+  });
+
+  // Комплекты тоже умеют лежать в корзине — напоминаниям и рассылкам нужно
+  // их название и цена, но в /catalog и склад они по-прежнему не попадают.
+  const kits = await getKitRecords(env);
+  kits.forEach(kit => {
+    const id = String(kit.id);
+    map.set(id, {
+      title: String(kit.title || 'Комплект'),
+      price: Number(kit.price) || 0,
+      category: String(kit.category || '')
     });
   });
 
@@ -2481,6 +2829,12 @@ async function validateOrderPricing(env, order) {
       // Товары, добавленные менеджером, живут в custom:<id>.
       const custom = await env.ORDERS_KV.get(customKey(id), 'json');
       if (custom && Number.isFinite(Number(custom.price))) expected = Number(custom.price);
+    }
+
+    if (expected === null && Number(id) >= KIT_ID_START) {
+      // Комплект: цена хранится в kit:<id>, собственного остатка нет.
+      const kit = await env.ORDERS_KV.get(kitKey(id), 'json');
+      if (kit && Number.isFinite(Number(kit.price))) expected = Number(kit.price);
     }
 
     if (expected === null && Number.isFinite(Number(BASE_PRICES[id]))) {
@@ -3514,7 +3868,7 @@ export default {
 
     // Публичные ручные правки и каталог: наличие, цена, описание, скрытые и
     // созданные менеджером товары. Все три ответа собираются из одного снимка.
-    if ((url.pathname === '/stock' || url.pathname === '/overrides' || url.pathname === '/catalog') && request.method === 'GET') {
+    if ((url.pathname === '/stock' || url.pathname === '/overrides' || url.pathname === '/catalog' || url.pathname === '/kits') && request.method === 'GET') {
       return serveStorefront(request, ctx, env);
     }
 
@@ -3693,6 +4047,10 @@ export default {
       const productId = String(body.productId || '').trim();
       if (!/^\d{1,12}$/.test(productId)) return json({ error: 'invalid_product' }, 400);
 
+      // Комплект — не отдельная складская единица: бронировать его нельзя.
+      const reservedKit = await env.ORDERS_KV.get(kitKey(productId), 'json');
+      if (reservedKit) return json({ error: 'kit_not_reservable' }, 400);
+
       const catalog = await buildProductCatalogMap(env);
       const info = catalog.get(productId);
       if (!info?.price) return json({ error: 'product_missing' }, 404);
@@ -3832,6 +4190,10 @@ export default {
       const productId = String(body.productId || '').trim();
       if (!productId) return json({ error: 'invalid_product' }, 400);
 
+      // У комплекта нет собственного остатка — он считается по составу.
+      const stockKit = await env.ORDERS_KV.get(kitKey(productId), 'json');
+      if (stockKit) return json({ error: 'kit_stock_derived' }, 400);
+
       const stock = Math.max(0, Math.min(999, Math.round(Number(body.stock) || 0)));
       const previousStockValue = await env.ORDERS_KV.get(stockKey(productId));
       await env.ORDERS_KV.put(stockKey(productId), String(stock));
@@ -3850,6 +4212,189 @@ export default {
       await purgeStorefrontCache(url.origin);
 
       return json({ stock, notified });
+    }
+
+    // Комплект из существующих товаров: не отдельный склад и не попадает в /catalog.
+    if (body.type === 'kit-create') {
+      if (!manager) return json({ error: 'manager_only' }, 403);
+
+      const title = String(body.title || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+      const price = Math.round(Number(body.price));
+      const oldPrice = Math.round(Number(body.oldPrice) || 0);
+      const desc = String(body.desc || '').trim().slice(0, 4000);
+      const category = PRODUCT_CATEGORIES.includes(body.category) ? body.category : 'accessories';
+
+      if (title.length < 2) return json({ error: 'invalid_title' }, 400);
+      if (!Number.isFinite(price) || price <= 0 || price > 1000000) {
+        return json({ error: 'invalid_price' }, 400);
+      }
+      if (!Number.isFinite(oldPrice) || oldPrice < 0 || oldPrice > 1000000) {
+        return json({ error: 'invalid_old_price' }, 400);
+      }
+
+      const normalized = normalizeKitComponents(body.components);
+      if (normalized.error) return json({ error: normalized.error }, 400);
+
+      const lookup = await loadComponentLookup(env);
+      const invalidComponent = validateKitComponents(normalized.components, lookup);
+      if (invalidComponent) return json(invalidComponent, 400);
+
+      const origin = new URL(request.url).origin;
+      const prepared = await prepareKitImages(env, body.images, origin);
+      if (prepared.error) return json({ error: prepared.error }, 400);
+
+      // Свои фото необязательны, но без фото в составе комплект публиковать нельзя.
+      if (!prepared.images.length && !firstComponentImage(normalized.components, lookup)) {
+        return json({ error: 'images_required' }, 400);
+      }
+
+      const id = await nextKitId(env);
+      const now = new Date().toISOString();
+      const kit = {
+        id,
+        title,
+        price,
+        oldPrice,
+        desc,
+        category,
+        images: prepared.images,
+        badges: normalizeKitBadges(body.badges),
+        components: normalized.components,
+        custom: true,
+        kit: true,
+        createdAt: now,
+        updatedAt: now,
+        createdBy: user.username || user.first_name || 'manager'
+      };
+
+      await env.ORDERS_KV.put(kitKey(id), JSON.stringify(kit));
+      await logManagerAction(env, user, 'kit', `Создал комплект «${title}» — ${formatMoney(price)}`);
+      await purgeStorefrontCache(origin);
+
+      return json({ kit: resolveKits([kit], lookup)[0] });
+    }
+
+    // Правка комплекта: состав, цена, текст, бейджи и необязательные свои фото.
+    if (body.type === 'kit') {
+      if (!manager) return json({ error: 'manager_only' }, 403);
+
+      const kitId = String(body.productId || body.kitId || '').trim();
+      if (!/^\d{1,12}$/.test(kitId)) return json({ error: 'invalid_product' }, 400);
+
+      const existing = await env.ORDERS_KV.get(kitKey(kitId), 'json');
+      if (!existing) return json({ error: 'kit_missing' }, 404);
+
+      const title = String(body.title || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+      const price = Math.round(Number(body.price));
+      const oldPrice = Math.round(Number(body.oldPrice) || 0);
+      const desc = String(body.desc || '').trim().slice(0, 4000);
+
+      if (title.length < 2) return json({ error: 'invalid_title' }, 400);
+      if (!Number.isFinite(price) || price <= 0 || price > 1000000) {
+        return json({ error: 'invalid_price' }, 400);
+      }
+      if (!Number.isFinite(oldPrice) || oldPrice < 0 || oldPrice > 1000000) {
+        return json({ error: 'invalid_old_price' }, 400);
+      }
+
+      let components = existing.components;
+      if (body.components !== undefined) {
+        const normalizedInput = normalizeKitComponents(body.components);
+        if (normalizedInput.error) return json({ error: normalizedInput.error }, 400);
+        components = normalizedInput.components;
+      }
+
+      const normalized = normalizeKitComponents(components);
+      if (normalized.error) return json({ error: 'invalid_components' }, 400);
+
+      const lookup = await loadComponentLookup(env);
+      const invalidComponent = validateKitComponents(normalized.components, lookup);
+      if (invalidComponent) return json(invalidComponent, 400);
+
+      const origin = new URL(request.url).origin;
+      const previousImages = Array.isArray(existing.images) ? existing.images : [];
+      let nextImages = previousImages;
+      let imagesChanged = false;
+
+      if (body.images !== undefined) {
+        if (!Array.isArray(body.images)) return json({ error: 'invalid_image' }, 400);
+        const prepared = await prepareKitImages(env, body.images, origin);
+        if (prepared.error) return json({ error: prepared.error }, 400);
+        nextImages = prepared.images;
+        imagesChanged = true;
+      }
+
+      if (!nextImages.length && !firstComponentImage(normalized.components, lookup)) {
+        return json({ error: 'images_required' }, 400);
+      }
+
+      const now = new Date().toISOString();
+      const author = user.username || user.first_name || 'manager';
+      const updated = {
+        ...existing,
+        id: existing.id,
+        title,
+        price,
+        oldPrice,
+        desc,
+        category: PRODUCT_CATEGORIES.includes(body.category)
+          ? body.category
+          : (PRODUCT_CATEGORIES.includes(existing.category) ? existing.category : 'accessories'),
+        images: nextImages,
+        badges: Array.isArray(body.badges)
+          ? normalizeKitBadges(body.badges)
+          : normalizeKitBadges(existing.badges),
+        components: normalized.components,
+        custom: true,
+        kit: true,
+        updatedAt: now,
+        updatedBy: author
+      };
+
+      await env.ORDERS_KV.put(kitKey(kitId), JSON.stringify(updated));
+      if (imagesChanged) await deleteReplacedMedia(env, previousImages, nextImages);
+
+      const changes = [];
+      if (Number(existing.price) !== price) {
+        changes.push(`цена ${formatMoney(existing.price)} → ${formatMoney(price)}`);
+      }
+      if (JSON.stringify(existing.components || []) !== JSON.stringify(normalized.components)) {
+        changes.push('состав');
+      }
+      if (imagesChanged) changes.push('фото');
+
+      await logManagerAction(
+        env,
+        user,
+        'kit',
+        `Изменил комплект «${title}»${changes.length ? `: ${changes.join(', ')}` : ''}`
+      );
+      await purgeStorefrontCache(origin);
+
+      return json({ kit: resolveKits([updated], lookup)[0] });
+    }
+
+    // Удаление комплекта: чистим только его собственные фото, товары не трогаем.
+    if (body.type === 'kit-delete') {
+      if (!manager) return json({ error: 'manager_only' }, 403);
+
+      const kitId = String(body.kitId || body.productId || '').trim();
+      if (!/^\d{1,12}$/.test(kitId)) return json({ error: 'invalid_product' }, 400);
+
+      const existing = await env.ORDERS_KV.get(kitKey(kitId), 'json');
+      if (!existing) return json({ error: 'kit_missing' }, 404);
+
+      await deleteReplacedMedia(env, Array.isArray(existing.images) ? existing.images : [], []);
+      await env.ORDERS_KV.delete(kitKey(kitId));
+
+      const watches = await env.ORDERS_KV.list({ prefix: `watch:${kitId}:` });
+      await Promise.all(watches.keys.map(key => env.ORDERS_KV.delete(key.name)));
+      await deleteProductReviews(env, kitId);
+
+      await logManagerAction(env, user, 'kit', `Удалил комплект «${existing.title || `#${kitId}`}» навсегда`);
+      await purgeStorefrontCache(new URL(request.url).origin);
+
+      return json({ ok: true });
     }
 
     // Новый товар из мини-приложения: фото сохраняем в KV и отдаём через /media/.
@@ -4019,6 +4564,10 @@ export default {
       const productId = String(body.productId || '').trim();
       if (!productId) return json({ error: 'invalid_product' }, 400);
 
+      // Комплект удаляется только через kit-delete, чтобы не оставить kit:<id> без фото-учёта.
+      const deleteKit = await env.ORDERS_KV.get(kitKey(productId), 'json');
+      if (deleteKit) return json({ error: 'is_kit' }, 400);
+
       const watches = await env.ORDERS_KV.list({ prefix: `watch:${productId}:` });
 
       const custom = await env.ORDERS_KV.get(customKey(productId), 'json');
@@ -4075,6 +4624,11 @@ export default {
       const previousStock = Number(body.previousStock);
 
       if (!productId) return json({ error: 'invalid_product' }, 400);
+
+      // Комплект правится только через type: 'kit' — у него другой состав полей.
+      const editingKit = await env.ORDERS_KV.get(kitKey(productId), 'json');
+      if (editingKit) return json({ error: 'is_kit' }, 400);
+
       if (title.length < 2) return json({ error: 'invalid_title' }, 400);
       if (!Number.isFinite(price) || price <= 0 || price > 1000000) {
         return json({ error: 'invalid_price' }, 400);

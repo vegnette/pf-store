@@ -61,6 +61,9 @@ const RESUME_SNOOZE = 3 * 24 * 60 * 60 * 1000;
 // --- СОСТОЯНИЕ ---
 let tg = window.Telegram?.WebApp || null;
 let products = [];
+// Все комплекты из Worker (включая неполные/невалидные — их видит только
+// менеджер в панели правок). В products попадают лишь валидные комплекты.
+let kits = [];
 let productsLoaded = false;
 let stockOverrides = {};
 let productOverrides = {};
@@ -373,6 +376,7 @@ function getBadgesHtml(product) {
   const badges = Array.isArray(product.badges) ? product.badges : [];
   let html = '';
   const discount = getDiscount(product);
+  if (product.kit) html += '<span class="badge-tag kit">КОМПЛЕКТ</span>';
   if (discount > 0) html += `<span class="badge-tag discount">-${discount}%</span>`;
   if (badges.includes('new')) html += '<span class="badge-tag new">NEW</span>';
   if (badges.includes('hit')) html += '<span class="badge-tag hit">ХИТ</span>';
@@ -999,6 +1003,11 @@ function openManagerChat(product, query = '') {
 
 // Бронь: заявка уходит менеджеру, предоплата — переводом, без комиссий.
 async function reserveProduct(product) {
+  if (product?.kit) {
+    showToast('Комплект бронировать нельзя', 'error');
+    return;
+  }
+
   const initData = ensureTelegramApp()?.initData || '';
   if (!ORDERS_ENDPOINT || !initData) {
     showToast('Откройте сайт через Telegram, чтобы забронировать', 'error');
@@ -1061,6 +1070,11 @@ async function reserveProduct(product) {
 
 async function openStockNotify(product) {
   if (!product) return;
+
+  if (product.kit) {
+    showToast('Наличие комплекта зависит от товаров в составе', 'error');
+    return;
+  }
 
   const initData = ensureTelegramApp()?.initData || '';
 
@@ -1161,6 +1175,10 @@ function applyProductOverrides() {
   let changed = filterHiddenProducts();
 
   products.forEach(product => {
+    // Комплекты приходят с Worker уже с учётом правок и остатка по составу;
+    // собственного stock:<kitId> у них нет.
+    if (product.kit) return;
+
     const id = String(product.id);
 
     const stockValue = stockOverrides[id];
@@ -1277,6 +1295,7 @@ function refreshOpenProductView() {
   }
   if (desc && product.desc) desc.textContent = product.desc;
 
+  renderProductKitInfo(product);
   renderProductStock(product);
   updateProductSeo(product);
 }
@@ -3044,6 +3063,7 @@ async function loadProducts() {
     // Товары, добавленные менеджером, лежат в Cloudflare KV. Подмешиваем
     // их к products.json до отрисовки, чтобы карточки сразу попали в каталог.
     await loadCustomProducts();
+    await loadKits();
 
     // Удалённые базовые товары не показываем даже до ответа Worker.
     loadCachedHiddenProducts();
@@ -3129,6 +3149,88 @@ function normalizeCustomProduct(item) {
   product.badges = Array.isArray(item.badges) ? item.badges : [];
   product.custom = true;
   return product;
+}
+
+// Комплект с Worker: товароподобная карточка + снимок состава. Остаток уже
+// посчитан сервером как минимум по составу, цена — с учётом правок товаров.
+function normalizeKit(item) {
+  if (!item || item.id == null) return null;
+
+  const idNum = Number(item.id);
+  const components = (Array.isArray(item.components) ? item.components : [])
+    .filter(component => component && component.productId != null)
+    .map(component => ({
+      productId: String(component.productId),
+      qty: Math.max(1, Math.min(99, Math.round(Number(component.qty) || 1))),
+      title: String(component.title || `Товар #${component.productId}`),
+      price: Number(component.price) || 0,
+      stock: Math.max(0, Number(component.stock) || 0),
+      image: typeof component.image === 'string' ? component.image : '',
+      category: String(component.category || ''),
+      available: component.available !== false
+    }));
+
+  return {
+    ...item,
+    id: Number.isFinite(idNum) ? idNum : item.id,
+    title: String(item.title || 'Комплект'),
+    price: Number(item.price) || 0,
+    oldPrice: Number(item.oldPrice) || 0,
+    stock: Math.max(0, Number(item.stock) || 0),
+    desc: String(item.desc || ''),
+    category: String(item.category || 'accessories'),
+    images: Array.isArray(item.images) ? item.images.filter(Boolean) : [],
+    ownImages: Array.isArray(item.ownImages) ? item.ownImages.filter(Boolean) : [],
+    badges: Array.isArray(item.badges)
+      ? item.badges.filter(badge => badge === 'new' || badge === 'hit')
+      : [],
+    components,
+    custom: true,
+    kit: true,
+    invalid: Boolean(item.invalid)
+  };
+}
+
+// Комплекты не лежат в /catalog: держим их отдельным списком и подмешиваем
+// валидные к products, чтобы карточки, корзина, избранное и поиск работали
+// как с обычными товарами.
+function applyKitsToProducts() {
+  const base = products.filter(product => !product.kit);
+  const validKits = kits.filter(kit => !kit.invalid).map(kit => ({ ...kit }));
+  products = [...base, ...validKits];
+  reconcileCart();
+}
+
+async function loadKits() {
+  // Сначала возвращаем уже известные комплекты (если каталог перезагрузили
+  // без сети) — затем обновляем их с Worker.
+  applyKitsToProducts();
+  if (!ORDERS_ENDPOINT) return;
+
+  try {
+    const response = await fetch(`${ORDERS_ENDPOINT}/kits`, {
+      headers: { Accept: 'application/json' },
+      cache: 'no-store'
+    });
+    if (!response.ok) return;
+
+    const data = await response.json();
+    if (!Array.isArray(data?.kits)) return;
+
+    kits = data.kits.map(normalizeKit).filter(Boolean);
+    applyKitsToProducts();
+  } catch (error) {
+    // офлайн — остаются прежние комплекты
+  }
+}
+
+// Короткая строка состава для карточки и модалки: «Товар × 2 + Товар».
+function kitSummary(product) {
+  const components = Array.isArray(product?.components) ? product.components : [];
+  if (!components.length) return '';
+  return components
+    .map(component => `${component.title || `Товар #${component.productId}`}${Number(component.qty) > 1 ? ` × ${component.qty}` : ''}`)
+    .join(' + ');
 }
 
 function updateCategoryVisibility() {
@@ -3258,8 +3360,9 @@ function getFilteredProducts() {
       const badges = Array.isArray(p.badges) ? p.badges : [];
       const badgeText = badges.includes('hit') ? 'хит' : '';
       const newText = badges.includes('new') ? 'новинка' : '';
+      const kitText = p.kit ? 'комплект набор' : '';
       return title.includes(query) || category.includes(query) || categoryRu.includes(query) ||
-        badgeText.includes(query) || newText.includes(query);
+        badgeText.includes(query) || newText.includes(query) || kitText.includes(query);
     });
   }
 
@@ -3311,9 +3414,17 @@ function buildProductCard(product, options = {}) {
               title="${escapeHtml(color.name || color.hex)}"
               aria-label="${escapeHtml(color.name || color.hex)}"></span>`).join('')}</div>`
     : '';
+  const kitSummaryText = product.kit ? kitSummary(product) : '';
+  const kitHtml = product.kit
+    ? `<div class="card-kit" title="${escapeHtml(kitSummaryText)}">${escapeHtml(kitSummaryText || 'Набор из товаров каталога')}</div>`
+    : '';
 
   let stockHtml;
-  if (isOutOfStock) {
+  if (product.kit) {
+    stockHtml = isOutOfStock
+      ? '<span class="card-stock out-of-stock">Сейчас не собрать</span>'
+      : `<span class="card-stock${stock <= 5 ? ' low-stock' : ''}">Можно собрать: ${stock} компл.</span>`;
+  } else if (isOutOfStock) {
     stockHtml = '<span class="card-stock out-of-stock">Нет в наличии</span>';
   } else if (stock <= 5) {
     stockHtml = `<span class="card-stock low-stock">Осталось ${stock} шт.</span>`;
@@ -3350,6 +3461,7 @@ function buildProductCard(product, options = {}) {
 
       <div class="card-body">
         <div class="card-title">${safeTitle}</div>
+        ${kitHtml}
         ${colorsHtml}
         <div class="card-price-block">
           <span class="card-price">${formatPrice(product.price)}</span>
@@ -4306,6 +4418,7 @@ function openProduct(id) {
   oldPriceEl.textContent = product.oldPrice && product.oldPrice > product.price ? formatPrice(product.oldPrice) : '';
 
   renderProductStock(product);
+  renderProductKitInfo(product);
 
   renderProductColors(product);
   renderProductGift(product);
@@ -4324,10 +4437,12 @@ function openProduct(id) {
   if (reserveBtn) {
     const stock = Number(product.stock) || 0;
     const deposit = RESERVATION_DEPOSIT_RUB;
-    reserveBtn.hidden = stock <= 0;
+    // Комплект — не отдельная складская единица: бронь и подписка на остаток
+    // к нему не применяются.
+    reserveBtn.hidden = Boolean(product.kit) || stock <= 0;
     reserveBtn.textContent = `ЗАБРОНИРОВАТЬ ЗА ${formatPrice(deposit)}`;
     reserveBtn.onclick = () => reserveProduct(product);
-    if (reserveHint) reserveHint.hidden = stock <= 0;
+    if (reserveHint) reserveHint.hidden = Boolean(product.kit) || stock <= 0;
   }
 
   const managerBtn = document.getElementById('askManagerBtn');
@@ -4405,6 +4520,29 @@ function openProduct(id) {
   });
 }
 
+function renderProductKitInfo(product) {
+  const el = document.getElementById('productKitInfo');
+  if (!el) return;
+
+  if (!product?.kit) {
+    el.hidden = true;
+    el.innerHTML = '';
+    return;
+  }
+
+  const components = Array.isArray(product.components) ? product.components : [];
+  el.hidden = false;
+  el.innerHTML = `
+    <div class="product-kit-title">В СОСТАВЕ КОМПЛЕКТА</div>
+    <ul class="product-kit-list">
+      ${components.map(component => `
+        <li>
+          <span>${escapeHtml(component.title)}${Number(component.qty) > 1 ? ` × ${component.qty}` : ''}</span>
+          <span class="product-kit-stock">${Number(component.stock) > 0 ? `${Number(component.stock)} шт.` : 'нет в наличии'}</span>
+        </li>`).join('')}
+    </ul>`;
+}
+
 function renderProductStock(product) {
   const stockEl = document.getElementById('productStock');
   if (!stockEl || !product) return;
@@ -4412,7 +4550,7 @@ function renderProductStock(product) {
   const stock = Number(product.stock) || 0;
 
   if (stock > 0) {
-    stockEl.textContent = `В НАЛИЧИИ: ${stock} ШТ.`;
+    stockEl.textContent = product.kit ? `МОЖНО СОБРАТЬ: ${stock} КОМПЛ.` : `В НАЛИЧИИ: ${stock} ШТ.`;
     stockEl.className = 'product-stock-status' + (stock <= 5 ? ' low' : '');
   } else {
     stockEl.textContent = 'НЕТ В НАЛИЧИИ — ДОСТУПЕН ПОД ЗАКАЗ';
@@ -4426,7 +4564,7 @@ function renderProductStock(product) {
   }
 
   const stockNotifyBtn = document.getElementById('stockNotifyBtn');
-  if (stockNotifyBtn) stockNotifyBtn.hidden = stock > 0;
+  if (stockNotifyBtn) stockNotifyBtn.hidden = Boolean(product.kit) || stock > 0;
 
   renderStockEditor(product);
 }
@@ -4435,7 +4573,7 @@ function renderStockEditor(product) {
   const editor = document.getElementById('stockEditor');
   if (!editor) return;
 
-  editor.hidden = !isManager || !ORDERS_ENDPOINT;
+  editor.hidden = !isManager || !ORDERS_ENDPOINT || Boolean(product?.kit);
   if (editor.hidden) return;
 
   const valueEl = document.getElementById('stockValue');
@@ -4505,6 +4643,9 @@ async function saveProductStock(product, stock) {
     playSound('success');
     triggerHaptic('success');
     showToast(stock > 0 ? `Наличие обновлено: ${stock} шт.` : 'Товар помечен как отсутствующий', 'success');
+
+    // Остаток комплектов зависит от остатков состава — обновляем их с Worker.
+    await loadKits();
     renderCatalog();
     return true;
   } catch (error) {
@@ -4944,6 +5085,9 @@ async function deleteCustomProduct(button) {
     saveCart();
     saveFavorites();
 
+    // Комплект, в составе которого был этот товар, станет невалидным.
+    await loadKits();
+
     renderCatalog();
     renderRecent();
     renderFavorites();
@@ -5199,6 +5343,567 @@ function resetEditMediaDrafts() {
   editVideoRemoved.clear();
 }
 
+// ============================================================
+// РЕЖИМ МЕНЕДЖЕРА: КОМПЛЕКТЫ
+// ============================================================
+
+function kitCategoryOptionsHtml(selected = 'accessories') {
+  return Object.entries(CATEGORY_LABELS)
+    .map(([value, label]) => `<option value="${value}"${value === selected ? ' selected' : ''}>${escapeHtml(label)}</option>`)
+    .join('');
+}
+
+function kitComponentOptionsHtml() {
+  const available = products.filter(product => !product.kit);
+  if (!available.length) return '<option value="">Нет доступных товаров</option>';
+
+  return '<option value="">Выберите товар…</option>' + available.map(product => {
+    const stock = Number(product.stock) || 0;
+    return `<option value="${escapeHtml(String(product.id))}">${escapeHtml(product.title)} · ${stock > 0 ? `${stock} шт.` : 'под заказ'} · ${formatPrice(Number(product.price) || 0)}</option>`;
+  }).join('');
+}
+
+function kitComponentRowHtml(component) {
+  const available = component.available !== false;
+  const stock = Math.max(0, Number(component.stock) || 0);
+  const meta = [
+    available ? `${stock} шт.` : 'недоступен',
+    Number(component.price) > 0 ? formatPrice(Number(component.price)) : ''
+  ].filter(Boolean).join(' · ');
+  const qty = Math.max(1, Math.min(99, Math.round(Number(component.qty) || 1)));
+
+  return `
+    <div class="kit-comp-row${available ? '' : ' kit-comp-row--bad'}" data-kit-component-row data-product-id="${escapeHtml(String(component.productId ?? ''))}"${available ? '' : ' data-kit-component-bad'}>
+      <div class="kit-comp-info">
+        <span class="kit-comp-title">${escapeHtml(String(component.title || `Товар #${component.productId}`))}</span>
+        <span class="kit-comp-meta">${escapeHtml(meta)}</span>
+      </div>
+      <input type="number" class="kit-comp-qty" data-kit-component-qty min="1" max="99" step="1" inputmode="numeric"
+             value="${qty}" aria-label="Количество">
+      <button type="button" class="kit-comp-remove" data-kit-component-remove aria-label="Убрать товар из комплекта">✕</button>
+    </div>`;
+}
+
+function kitComponentsEditorHtml(components = []) {
+  const list = Array.isArray(components) ? components : [];
+  return `
+    <div class="edit-field edit-field--wide kit-components-field">
+      <span>СОСТАВ КОМПЛЕКТА</span>
+      <div class="kit-components" data-kit-components>
+        ${list.map(kitComponentRowHtml).join('')}
+      </div>
+      <div class="kit-comp-add">
+        <select data-kit-component-select aria-label="Товар для комплекта">${kitComponentOptionsHtml()}</select>
+        <button type="button" class="kit-comp-add-btn" data-kit-add-component>＋ ДОБАВИТЬ</button>
+      </div>
+      <span class="edit-colors-hint">Наличие считается по составу: минимум из остатков, делённых на количество. До 20 позиций, количество 1–99.</span>
+    </div>`;
+}
+
+function kitPhotosGridHtml(kit = null) {
+  const own = Array.isArray(kit?.ownImages) ? kit.ownImages : [];
+  const fallback = own.length ? '' : (getProductImages(kit || {})[0] || '');
+  const ownHtml = own.map(src => `
+      <div class="edit-media-item" data-kit-image>
+        <img src="${escapeHtml(src)}" alt="" loading="lazy" decoding="async"
+             onerror="imageFallback(this)">
+        <button type="button" data-kit-image-remove aria-label="Удалить фото">✕</button>
+      </div>`).join('');
+  const fallbackHtml = fallback && fallback !== NO_PHOTO ? `
+      <div class="edit-media-item edit-media-item--fallback" title="Фото подтягивается из состава">
+        <img src="${escapeHtml(fallback)}" alt="" loading="lazy" decoding="async"
+             onerror="imageFallback(this)">
+      </div>` : '';
+
+  return `
+    <div class="edit-media-grid" data-kit-photos>
+      ${ownHtml}${fallbackHtml}
+      <label class="edit-media-add">
+        <input type="file" accept="image/*" multiple data-kit-photos-input>
+        <span class="edit-media-plus" aria-hidden="true">＋</span>
+      </label>
+    </div>`;
+}
+
+function kitCreateFormHtml() {
+  return `
+    <section class="edit-create edit-kit-create" data-kit-create>
+      <div class="edit-create-title">Новый комплект</div>
+      <p class="edit-create-sub">Набор из уже существующих товаров. Покупатель увидит отдельную карточку с бейджем «КОМПЛЕКТ», а склад и закупка посчитают только товары в составе.</p>
+
+      <div class="edit-media">
+        ${kitPhotosGridHtml(null)}
+        <div class="edit-kit-photo-hint">ФОТО КОМПЛЕКТА · НЕОБЯЗАТЕЛЬНО<br>Если не загрузить, возьмём фото первого товара с картинкой.</div>
+      </div>
+
+      <label class="edit-field edit-field--title">
+        <span>НАЗВАНИЕ КОМПЛЕКТА</span>
+        <input type="text" maxlength="120" data-kit-field="title" enterkeyhint="done"
+               autocapitalize="sentences" placeholder="Например, Набор в дорогу: наушники + колонка">
+      </label>
+
+      <div class="edit-grid edit-grid--kit-create">
+        <label class="edit-field">
+          <span>ЦЕНА, ₽</span>
+          <input type="number" min="1" max="1000000" step="1" inputmode="numeric"
+                 data-kit-field="price" placeholder="0">
+        </label>
+        <label class="edit-field">
+          <span>СТАРАЯ ЦЕНА, ₽</span>
+          <input type="number" min="0" max="1000000" step="1" inputmode="numeric"
+                 data-kit-field="oldPrice" value="0">
+        </label>
+      </div>
+
+      <label class="edit-field edit-field--wide">
+        <span>КАТЕГОРИЯ</span>
+        <select data-kit-field="category">${kitCategoryOptionsHtml('accessories')}</select>
+      </label>
+
+      <div class="edit-badges-field">
+        <span>БЕЙДЖИ</span>
+        <label><input type="checkbox" data-kit-badge value="new"> NEW</label>
+        <label><input type="checkbox" data-kit-badge value="hit"> ХИТ</label>
+      </div>
+
+      ${kitComponentsEditorHtml([])}
+
+      <label class="edit-field edit-field--wide">
+        <span>ОПИСАНИЕ</span>
+        <textarea rows="4" maxlength="4000" data-kit-field="desc"
+                  placeholder="Что входит и для кого набор"></textarea>
+      </label>
+
+      <div class="edit-actions">
+        <button type="button" class="edit-save" data-kit-create-save>ДОБАВИТЬ КОМПЛЕКТ</button>
+        <span class="edit-status" data-kit-status></span>
+      </div>
+    </section>`;
+}
+
+function kitEditCardHtml(kit) {
+  const cover = getProductImages(kit)[0] || NO_PHOTO;
+  const stock = Number(kit.stock) || 0;
+  const badges = Array.isArray(kit.badges) ? kit.badges : [];
+  const statusText = kit.invalid
+    ? 'состав неполный — не показывается покупателям'
+    : (stock > 0 ? `можно собрать ${stock} шт.` : 'нет в наличии');
+
+  return `
+    <article class="edit-card edit-kit-card${kit.invalid ? ' edit-kit-card--invalid' : ''}" data-kit-id="${kit.id}">
+      <div class="edit-card-head">
+        <img src="${escapeHtml(cover)}" alt="" width="72" height="72" loading="lazy" decoding="async"
+             onerror="imageFallback(this)">
+        <div class="edit-card-heading">
+          <div class="edit-card-title">${escapeHtml(kit.title)} <span class="kit-inline-badge">КОМПЛЕКТ</span></div>
+          <div class="edit-card-meta" data-kit-meta>ID ${kit.id} · ${escapeHtml(CATEGORY_LABELS[kit.category] || kit.category || '')} · ${statusText}</div>
+        </div>
+      </div>
+
+      <div class="edit-media">
+        ${kitPhotosGridHtml(kit)}
+        <div class="edit-kit-photo-hint">Свои фото необязательны: без них используется фото первого товара с картинкой.</div>
+      </div>
+
+      <label class="edit-field edit-field--title">
+        <span>НАЗВАНИЕ КОМПЛЕКТА</span>
+        <input type="text" maxlength="120" data-kit-field="title" enterkeyhint="done"
+               autocapitalize="sentences" value="${escapeHtml(kit.title)}">
+      </label>
+
+      <div class="edit-grid">
+        <label class="edit-field">
+          <span>ЦЕНА, ₽</span>
+          <input type="number" min="1" max="1000000" step="1" inputmode="numeric"
+                 data-kit-field="price" value="${Number(kit.price) || 0}">
+        </label>
+        <label class="edit-field">
+          <span>СТАРАЯ ЦЕНА, ₽</span>
+          <input type="number" min="0" max="1000000" step="1" inputmode="numeric"
+                 data-kit-field="oldPrice" value="${Number(kit.oldPrice) || 0}">
+        </label>
+        <div class="edit-field edit-field--readonly">
+          <span>ОСТАТОК</span>
+          <div class="edit-kit-stock">${stock > 0 ? `${stock} шт.` : '0 шт.'}</div>
+        </div>
+      </div>
+
+      <label class="edit-field edit-field--wide">
+        <span>КАТЕГОРИЯ</span>
+        <select data-kit-field="category">${kitCategoryOptionsHtml(kit.category)}</select>
+      </label>
+
+      <div class="edit-badges-field">
+        <span>БЕЙДЖИ</span>
+        <label><input type="checkbox" data-kit-badge value="new"${badges.includes('new') ? ' checked' : ''}> NEW</label>
+        <label><input type="checkbox" data-kit-badge value="hit"${badges.includes('hit') ? ' checked' : ''}> ХИТ</label>
+      </div>
+
+      ${kitComponentsEditorHtml(kit.components)}
+
+      <label class="edit-field edit-field--wide">
+        <span>ОПИСАНИЕ</span>
+        <textarea rows="5" maxlength="4000" data-kit-field="desc">${escapeHtml(kit.desc || '')}</textarea>
+      </label>
+
+      <div class="edit-actions">
+        <button type="button" class="edit-save" data-kit-save>СОХРАНИТЬ</button>
+        <button type="button" class="edit-delete" data-kit-delete>УДАЛИТЬ</button>
+        <span class="edit-status" data-kit-status></span>
+      </div>
+    </article>`;
+}
+
+function addKitComponent(scope) {
+  const select = scope?.querySelector('[data-kit-component-select]');
+  const list = scope?.querySelector('[data-kit-components]');
+  if (!select || !list) return;
+
+  const productId = String(select.value || '').trim();
+  if (!productId) {
+    showToast('Выберите товар из списка', 'error');
+    return;
+  }
+
+  const rows = [...list.querySelectorAll('[data-kit-component-row]')];
+  const existing = rows.find(row => String(row.dataset.productId) === productId);
+  if (existing) {
+    const qtyInput = existing.querySelector('[data-kit-component-qty]');
+    if (qtyInput) qtyInput.value = String(Math.min(99, (Number(qtyInput.value) || 1) + 1));
+    select.value = '';
+    return;
+  }
+
+  if (rows.length >= 20) {
+    showToast('В комплекте максимум 20 позиций', 'error');
+    return;
+  }
+
+  const product = products.find(item => String(item.id) === productId && !item.kit);
+  if (!product) return;
+
+  list.insertAdjacentHTML('beforeend', kitComponentRowHtml({
+    productId: product.id,
+    qty: 1,
+    title: product.title,
+    price: product.price,
+    stock: product.stock,
+    available: true
+  }));
+  select.value = '';
+}
+
+function readKitComponents(scope) {
+  return [...(scope?.querySelectorAll('[data-kit-component-row]') || [])].map(row => {
+    const qtyInput = row.querySelector('[data-kit-component-qty]');
+    const qty = Math.max(1, Math.min(99, Math.round(Number(qtyInput?.value) || 1)));
+    if (qtyInput) qtyInput.value = String(qty);
+    return {
+      productId: String(row.dataset.productId || '').trim(),
+      qty
+    };
+  }).filter(item => /^\d{1,12}$/.test(item.productId));
+}
+
+function readKitFields(scope) {
+  const field = name => scope.querySelector(`[data-kit-field="${name}"]`)?.value;
+  const category = String(field('category') || 'accessories');
+  const badges = [...scope.querySelectorAll('[data-kit-badge]:checked')]
+    .map(input => input.value)
+    .filter(value => value === 'new' || value === 'hit');
+  const images = [...scope.querySelectorAll('[data-kit-image] img')]
+    .map(img => img.getAttribute('src'))
+    .filter(Boolean);
+
+  return {
+    title: String(field('title') || '').replace(/\s+/g, ' ').trim().slice(0, 120),
+    price: Math.round(Number(field('price'))),
+    oldPrice: Math.max(0, Math.round(Number(field('oldPrice')) || 0)),
+    desc: String(field('desc') || '').trim().slice(0, 4000),
+    category: CATEGORY_LABELS[category] ? category : 'accessories',
+    badges,
+    components: readKitComponents(scope),
+    images
+  };
+}
+
+function validateKitFields(payload) {
+  if (payload.title.length < 2) {
+    return { error: 'Название: минимум 2 символа', field: 'title' };
+  }
+  if (!Number.isFinite(payload.price) || payload.price <= 0) {
+    return { error: 'Цена должна быть больше нуля', field: 'price' };
+  }
+  if (payload.oldPrice > 0 && payload.oldPrice <= payload.price) {
+    return { error: 'Старая цена должна быть больше новой', field: 'oldPrice' };
+  }
+  if (!payload.components.length) {
+    return { error: 'Добавьте хотя бы один товар в комплект' };
+  }
+  return null;
+}
+
+const KIT_ERROR_MESSAGES = {
+  manager_only: 'Нет прав менеджера',
+  invalid_title: 'Название: от 2 до 120 символов',
+  invalid_price: 'Проверьте цену',
+  invalid_old_price: 'Проверьте старую цену',
+  components_required: 'Добавьте хотя бы один товар в комплект',
+  too_many_components: 'В комплекте максимум 20 позиций',
+  invalid_component: 'Проверьте количество и состав комплекта',
+  invalid_components: 'Проверьте состав комплекта',
+  component_missing: 'Товар из состава больше не продаётся — уберите его из комплекта',
+  component_hidden: 'Товар из состава скрыт — уберите его из комплекта',
+  images_required: 'Добавьте фото комплекта или товар с фото в состав',
+  invalid_image: 'Фото не подходит — выберите JPG, PNG или WebP',
+  image_too_large: 'Фото слишком большое — попробуйте другое',
+  kit_missing: 'Комплект не найден — обновите список'
+};
+
+function kitErrorMessage(error) {
+  return KIT_ERROR_MESSAGES[error] || 'Не удалось сохранить комплект';
+}
+
+async function handleKitPhotos(input) {
+  const scope = input.closest('[data-kit-create], [data-kit-id]');
+  const grid = scope?.querySelector('[data-kit-photos]');
+  if (!grid) return;
+
+  const free = MAX_PRODUCT_PHOTOS - grid.querySelectorAll('[data-kit-image]').length;
+  if (free <= 0) {
+    showToast(`Можно добавить не больше ${MAX_PRODUCT_PHOTOS} фото`, 'error');
+    input.value = '';
+    return;
+  }
+
+  const files = Array.from(input.files || []);
+  const selected = files.slice(0, free);
+  if (files.length > free) {
+    showToast(`Можно добавить не больше ${MAX_PRODUCT_PHOTOS} фото`, 'error');
+  }
+
+  for (const file of selected) {
+    if (!file.type.startsWith('image/')) continue;
+    try {
+      const src = await preparePhoto(file);
+      const item = document.createElement('div');
+      item.className = 'edit-media-item';
+      item.dataset.kitImage = '';
+      item.innerHTML = `
+        <img src="${src}" alt="" loading="lazy" decoding="async"
+             onerror="imageFallback(this)">
+        <button type="button" data-kit-image-remove aria-label="Удалить фото">✕</button>`;
+      const addLabel = grid.querySelector('.edit-media-add');
+      if (addLabel) grid.insertBefore(item, addLabel);
+      else grid.appendChild(item);
+      // Подсказка «фото из состава» нужна только пока своих фото нет.
+      grid.querySelector('.edit-media-item--fallback')?.remove();
+    } catch (error) {
+      showToast('Не удалось прочитать фото', 'error');
+    }
+  }
+
+  input.value = '';
+}
+
+// Если менеджер убрал все свои фото комплекта, возвращаем превью фото из
+// состава (как будет на витрине), не сохраняя его в images.
+function syncKitFallbackPreview(scope) {
+  const grid = scope?.querySelector('[data-kit-photos]');
+  if (!grid) return;
+
+  const ownCount = grid.querySelectorAll('[data-kit-image]').length;
+  const existing = grid.querySelector('.edit-media-item--fallback');
+  if (ownCount > 0) {
+    existing?.remove();
+    return;
+  }
+  if (existing) return;
+
+  const kitId = scope.dataset?.kitId;
+  const kit = kits.find(item => String(item.id) === String(kitId));
+  const fallback = (kit?.components || []).find(component => component.image)?.image || '';
+  if (!fallback || fallback === NO_PHOTO) return;
+
+  const html = `
+      <div class="edit-media-item edit-media-item--fallback" title="Фото подтягивается из состава">
+        <img src="${escapeHtml(fallback)}" alt="" loading="lazy" decoding="async"
+             onerror="imageFallback(this)">
+      </div>`;
+  const addLabel = grid.querySelector('.edit-media-add');
+  if (addLabel) addLabel.insertAdjacentHTML('beforebegin', html);
+  else grid.insertAdjacentHTML('afterbegin', html);
+}
+
+async function createKitFromForm(button) {
+  const scope = button.closest('[data-kit-create]');
+  if (!scope) return;
+
+  const payload = readKitFields(scope);
+  const problem = validateKitFields(payload);
+  if (problem) {
+    showToast(problem.error, 'error');
+    if (problem.field) scope.querySelector(`[data-kit-field="${problem.field}"]`)?.focus();
+    return;
+  }
+
+  const initData = ensureTelegramApp()?.initData || '';
+  if (!ORDERS_ENDPOINT || !initData) {
+    showToast('Откройте сайт через Telegram, чтобы добавлять комплекты', 'error');
+    return;
+  }
+
+  const statusEl = scope.querySelector('[data-kit-status]');
+  button.disabled = true;
+  button.textContent = 'ДОБАВЛЯЮ…';
+  if (statusEl) statusEl.textContent = 'Сохраняем…';
+
+  try {
+    const response = await fetch(ORDERS_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'kit-create', initData, ...payload })
+    });
+    const data = await response.json().catch(() => ({}));
+
+    if (!response.ok || !data.kit) {
+      showToast(kitErrorMessage(data.error), 'error');
+      if (statusEl) statusEl.textContent = '';
+      return;
+    }
+
+    await loadKits();
+    renderCatalog();
+    renderRecent();
+    updateCategoryVisibility();
+    updateUI();
+    renderEditList();
+
+    playSound('success');
+    triggerHaptic('success');
+    showToast('Комплект добавлен в каталог', 'success');
+  } catch (error) {
+    showToast('Нет связи с сервером', 'error');
+  } finally {
+    button.disabled = false;
+    button.textContent = 'ДОБАВИТЬ КОМПЛЕКТ';
+  }
+}
+
+async function saveKitFromEditCard(button) {
+  const card = button.closest('[data-kit-id]');
+  const kitId = String(card?.dataset.kitId || '').trim();
+  const kit = kits.find(item => String(item.id) === kitId);
+  if (!card || !kit) return;
+
+  const payload = readKitFields(card);
+  const problem = validateKitFields(payload);
+  if (problem) {
+    showToast(problem.error, 'error');
+    if (problem.field) card.querySelector(`[data-kit-field="${problem.field}"]`)?.focus();
+    return;
+  }
+
+  const initData = ensureTelegramApp()?.initData || '';
+  if (!ORDERS_ENDPOINT || !initData) {
+    showToast('Откройте сайт через Telegram, чтобы сохранять изменения', 'error');
+    return;
+  }
+
+  const statusEl = card.querySelector('[data-kit-status]');
+  button.disabled = true;
+  button.textContent = 'СОХРАНЯЮ…';
+  if (statusEl) statusEl.textContent = '';
+
+  try {
+    const response = await fetch(ORDERS_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'kit', productId: kitId, initData, ...payload })
+    });
+    const data = await response.json().catch(() => ({}));
+
+    if (!response.ok || !data.kit) {
+      showToast(kitErrorMessage(data.error), 'error');
+      return;
+    }
+
+    await loadKits();
+    renderCatalog();
+    renderRecent();
+    renderFavorites();
+    renderResumeBanner();
+    updateCategoryVisibility();
+    updateUI();
+    updateFavoriteUI();
+    refreshOpenProductView();
+    renderEditList();
+
+    playSound('success');
+    triggerHaptic('success');
+    showToast('Комплект обновлён', 'success');
+  } catch (error) {
+    showToast('Нет связи с сервером', 'error');
+  } finally {
+    button.disabled = false;
+    button.textContent = 'СОХРАНИТЬ';
+  }
+}
+
+async function deleteKit(button) {
+  const card = button.closest('[data-kit-id]');
+  const kitId = String(card?.dataset.kitId || '').trim();
+  const kit = kits.find(item => String(item.id) === kitId);
+  if (!card || !kit) return;
+
+  const initData = ensureTelegramApp()?.initData || '';
+  if (!ORDERS_ENDPOINT || !initData) {
+    showToast('Откройте сайт через Telegram, чтобы удалять комплекты', 'error');
+    return;
+  }
+
+  button.disabled = true;
+
+  try {
+    const response = await fetch(ORDERS_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'kit-delete', kitId, initData })
+    });
+    const data = await response.json().catch(() => ({}));
+
+    if (!response.ok) {
+      showToast(kitErrorMessage(data.error), 'error');
+      return;
+    }
+
+    kits = kits.filter(item => String(item.id) !== kitId);
+    products = products.filter(item => String(item.id) !== kitId);
+    cart = cart.filter(item => String(item.id) !== kitId);
+    favorites = favorites.filter(id => String(id) !== kitId);
+    saveCart();
+    saveFavorites();
+
+    await loadKits();
+    renderCatalog();
+    renderRecent();
+    renderFavorites();
+    updateCategoryVisibility();
+    updateUI();
+    updateFavoriteUI();
+    refreshOpenProductView();
+    renderEditList();
+
+    playSound('success');
+    triggerHaptic('success');
+    showToast('Комплект удалён', 'success');
+  } catch (error) {
+    showToast('Нет связи с сервером', 'error');
+  } finally {
+    button.disabled = false;
+  }
+}
+
 function renderEditList() {
   const container = document.getElementById('editList');
   if (!container) return;
@@ -5293,7 +5998,7 @@ function renderEditList() {
       </div>
     </section>`;
 
-  const cards = products.map(product => {
+  const cards = products.filter(product => !product.kit).map(product => {
     const image = getProductImages(product)[0] || NO_PHOTO;
     const images = getProductImages(product);
     const desc = typeof product.desc === 'string' ? product.desc : '';
@@ -5392,7 +6097,21 @@ function renderEditList() {
       </article>`;
   }).join('');
 
-  container.innerHTML = createForm + cards;
+  const kitCards = kits.length
+    ? kits.map(kitEditCardHtml).join('')
+    : '<div class="edit-kits-empty">Комплектов пока нет. Соберите первый из товаров каталога.</div>';
+
+  const kitSection = `
+    <section class="edit-kits" aria-label="Комплекты">
+      <div class="edit-kits-head">
+        <div class="edit-kits-title">КОМПЛЕКТЫ</div>
+        <p class="edit-kits-sub">Наборы из товаров каталога. Не создают новый склад: остаток считается по составу, а склад и закупка видят только товары внутри.</p>
+      </div>
+      ${kitCreateFormHtml()}
+      ${kitCards}
+    </section>`;
+
+  container.innerHTML = createForm + cards + kitSection;
   renderPendingPhotos();
   renderPendingVideo();
 
@@ -5656,6 +6375,9 @@ async function saveProductFromEditCard(button) {
       ? `Сохранено · уведомлено ${data.notified}`
       : 'Сохранено';
   }
+
+  // Правка названия/цены/фото товара влияет на комплекты, где он в составе.
+  await loadKits();
 
   renderCatalog();
   renderRecent();
@@ -6763,6 +7485,54 @@ function bindEvents() {
       return;
     }
 
+    // Комплекты: сохранить правку карточки или создать новый.
+    const kitSaveButton = event.target.closest('[data-kit-save]');
+    if (kitSaveButton) {
+      saveKitFromEditCard(kitSaveButton);
+      return;
+    }
+
+    const kitCreateButton = event.target.closest('[data-kit-create-save]');
+    if (kitCreateButton) {
+      createKitFromForm(kitCreateButton);
+      return;
+    }
+
+    const kitDeleteButton = event.target.closest('[data-kit-delete]');
+    if (kitDeleteButton) {
+      const card = kitDeleteButton.closest('[data-kit-id]');
+      const kit = kits.find(item => String(item.id) === String(card?.dataset.kitId || ''));
+      if (!kit) return;
+
+      openConfirm({
+        title: 'Удалить комплект?',
+        text: `«${kit.title}» исчезнет из каталога. Товары в его составе останутся на месте.`,
+        confirmText: 'УДАЛИТЬ',
+        onConfirm: () => deleteKit(kitDeleteButton)
+      });
+      return;
+    }
+
+    const kitAddComponent = event.target.closest('[data-kit-add-component]');
+    if (kitAddComponent) {
+      addKitComponent(kitAddComponent.closest('[data-kit-create], [data-kit-id]'));
+      return;
+    }
+
+    const kitRemoveComponent = event.target.closest('[data-kit-component-remove]');
+    if (kitRemoveComponent) {
+      kitRemoveComponent.closest('[data-kit-component-row]')?.remove();
+      return;
+    }
+
+    const kitRemoveImage = event.target.closest('[data-kit-image-remove]');
+    if (kitRemoveImage) {
+      const scope = kitRemoveImage.closest('[data-kit-create], [data-kit-id]');
+      kitRemoveImage.closest('[data-kit-image]')?.remove();
+      if (scope) syncKitFallbackPreview(scope);
+      return;
+    }
+
     const removePhoto = event.target.closest('[data-create-photo-remove]');
     if (removePhoto) {
       pendingProductPhotos.splice(Number(removePhoto.dataset.createPhotoRemove), 1);
@@ -6854,6 +7624,18 @@ function bindEvents() {
     const editPhotosInput = event.target.closest('[data-edit-photos-input]');
     if (editPhotosInput) {
       handleEditPhotos(editPhotosInput);
+      return;
+    }
+
+    const kitPhotosInput = event.target.closest('[data-kit-photos-input]');
+    if (kitPhotosInput) {
+      handleKitPhotos(kitPhotosInput);
+      return;
+    }
+
+    const kitQtyInput = event.target.closest('[data-kit-component-qty]');
+    if (kitQtyInput) {
+      kitQtyInput.value = String(Math.max(1, Math.min(99, Math.round(Number(kitQtyInput.value) || 1))));
       return;
     }
 

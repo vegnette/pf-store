@@ -76,6 +76,8 @@ Telegram присылает его только с заголовком `x-teleg
 - `GET /stock` — только наличие, оставлен для старых версий сайта.
 - `POST /` `{ type:'stock', productId, stock, title, price, initData }` — менеджер
   меняет наличие. Если `stock > 0`, всем подписчикам уходит сообщение.
+  Для ID комплектов (`kit:<id>`) возвращает `400 kit_stock_derived`: остаток
+  комплекта считается по составу, собственного `stock:<id>` у него нет.
 - `POST /` `{ type:'product', productId, title, price, oldPrice, stock, desc, category?, previousStock, images?, gift?, colors?, multiColor?, videoMediaId?, videoPoster?, removeVideo?, initData }` —
   менеджер меняет название (2–120 символов, иначе `400 invalid_title`), цену,
   старую цену, наличие и описание. `images` — полный новый список фото
@@ -109,8 +111,33 @@ Telegram присылает его только с заголовком `x-teleg
   из `products.json` навсегда блокируется через KV-ключ `hidden:<id>`;
   его ручные правки, наличие и подписки тоже удаляются. Сайт кеширует
   список удалённых ID, чтобы они не мелькали и не открывались по прямой ссылке.
+  Для ID комплекта `product` и `product-delete` возвращают `400 is_kit`
+  (бронь — `kit_not_reservable`, наличие — `kit_stock_derived`).
 - `GET /catalog` — публичный список товаров, созданных менеджером. Сайт
-  подмешивает его к `products.json` при загрузке.
+  подмешивает его к `products.json` при загрузке. Комплекты в `/catalog`
+  не попадают.
+- `GET /kits` — публичный список комплектов (наборов из существующих товаров):
+  `{"kits":[{id,title,price,oldPrice,desc,category,images,ownImages,badges,components,stock,custom:true,kit:true,invalid?}]}`.
+  `components` — снимок состава `{productId,qty,title,price,stock,image,category,available}`,
+  `images` — свои фото или фото первого товара с картинкой, `ownImages` — только
+  свои. `stock` — минимум `floor(остаток товара / количество)` по составу.
+  Комплект с удалённым/скрытым товаром помечается `invalid:true` и не выводится
+  на витрине, но остаётся в панели менеджера для починки или удаления.
+- `POST /` `{ type:'kit-create', title, price, oldPrice, desc, category, badges, components:[{productId,qty}], images?, initData }` —
+  только менеджер: создаёт комплект из уже существующих видимых товаров (не
+  комплектов). Название 2–120 символов, цена `1…1000000`, `oldPrice` `0…1000000`,
+  до 20 позиций, `qty` 1–99 (дубликаты суммируются). Свои фото необязательны
+  (`images` — data URL JPEG/PNG/WebP или ссылки, до 10); если их нет, нужно хотя
+  бы одно фото в составе, иначе `400 images_required`. Возвращает `{kit}` с ID
+  от 2001 (с пропуском занятых ID товаров и комплектов).
+- `POST /` `{ type:'kit', productId, title, price, oldPrice, desc, category, badges, components, images?, initData }` —
+  только менеджер: обновляет комплект `kit:<id>`. `components` можно не
+  передавать, чтобы оставить прежний состав; `images` можно не передавать, чтобы
+  оставить прежние свои фото. Заменённые свои фото удаляются из KV, фото товаров
+  из состава не трогаются.
+- `POST /` `{ type:'kit-delete', kitId, initData }` — только менеджер: удаляет
+  `kit:<id>`, его собственные фото и подписки/отзывы, не затрагивая товары
+  состава. Удалить комплект через `product-delete` нельзя (`is_kit`).
 - `GET /media/<uuid>` — фото или видео товара из KV. Отдаётся с годовым кешем;
   для видео поддерживаются Range-запросы (нужны Safari на iPhone), а большие
   ролики отдаются потоком по кускам: первые байты приходят сразу, без
@@ -146,6 +173,15 @@ Telegram присылает его только с заголовком `x-teleg
 `/media/<uuid>`. Товары из
 `products.json` (ID 1–5) не перезаписываются: новые получают ID от 1001.
 Правка такого товара обновляет `custom:<id>`, а не `product:<id>`.
+
+Комплекты лежат отдельно: `kit:<id>` (ID от 2001) —
+`{"id","title","price","oldPrice","desc","category","images","badges","components":[{productId,qty}],"custom":true,"kit":true,"createdAt","updatedAt","createdBy","updatedBy"}`.
+`images` — только собственные загруженные фото комплекта (их файлы `media:<uuid>`
+удаляются при замене/удалении); фото товаров из состава не копируются и не
+удаляются. Комплект не считается складской позицией: в `/catalog`, `custom:`,
+`stock:` и склад/закупку не попадает, а его наличие и цена считаются по составу.
+Мини-приложение `zakup` дополнительно отбрасывает записи с `kit:true`, если они
+случайно окажутся в ответе.
 
 ## Отзывы товаров
 
@@ -370,6 +406,7 @@ const TELEGRAM_BOT_USERNAME = 'имя_вашего_бота';
 
 - `GET  /?initData=...` — список заказов (свои или все для менеджера);
 - `GET  /overrides` — публичные правки названия, наличия, цены и описания;
+- `GET  /kits` — публичный список комплектов;
 - `GET  /reviews?product=<id>` — публичные отзывы товара;
 - `GET  /stats?days=7&initData=...` — воронка магазина (только менеджер);
 - `GET  /inbox?initData=...` — инбокс менеджера (заказы, брони, отзывы, остатки);
@@ -380,6 +417,8 @@ const TELEGRAM_BOT_USERNAME = 'имя_вашего_бота';
 - `POST /` `{ type: 'status', id, status, initData }` — статус (только менеджер);
 - `POST /` `{ type: 'product', productId, title, price, oldPrice, stock, desc, initData }` —
   правка товара (только менеджер);
+- `POST /` `{ type: 'kit-create', ... }` / `{ type: 'kit', ... }` / `{ type: 'kit-delete', ... }` —
+  создание, правка и удаление комплектов (только менеджер);
 - `POST /` `{ type: 'favorites', ids, initData }` — синхронизация избранного;
 - `POST /` `{ type: 'cart', items, initData }` — синхронизация корзины для напоминаний;
 - `POST /` `{ type: 'reserve', productId, initData }` — заявка на бронь с предоплатой;
