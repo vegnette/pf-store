@@ -5049,7 +5049,7 @@ export default {
     ctx.waitUntil(releaseExpiredReservations(env).catch(() => {}));
     ctx.waitUntil(processBroadcasts(env).catch(() => {}));
 
-    if (event.cron === '0 * * * *' || event.cron === '0 14 * * *') {
+    if (event.cron === '0 * * * *') {
       ctx.waitUntil(sendCartReminders(env).catch(() => {}));
     }
 
