@@ -2875,6 +2875,46 @@ textarea:focus-visible,
 }
 
 .edit-media-plus { font-size: 22px; line-height: 1; }
+.edit-media-add[hidden] { display: none; }
+
+/* Фото комплекта: первое своё, остальные из состава */
+.kit-auto-block { margin: 0 0 12px; }
+.kit-auto-title {
+  margin-bottom: 6px;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.8px;
+  color: var(--text-3);
+  text-transform: uppercase;
+}
+.kit-auto-photos { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px; }
+.edit-media-item--auto { border-style: dashed; }
+.edit-media-item--auto img { object-fit: cover; }
+.kit-auto-num {
+  position: absolute;
+  left: 3px;
+  bottom: 3px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.72);
+  color: #fff;
+  font-size: 9px;
+  font-weight: 800;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.kit-auto-empty {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  font-size: 10px;
+  line-height: 1.45;
+  color: var(--text-3);
+}
 
 /* Цвета товара в редакторе менеджера */
 .edit-colors {

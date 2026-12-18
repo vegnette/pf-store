@@ -201,6 +201,8 @@ const STOREFRONT_PATHS = ['/catalog', '/overrides', '/stock', '/kits'];
 // ID начинаются с 2001, чтобы не пересекаться с товарами менеджера (1001+).
 const KIT_ID_START = 2001;
 const MAX_KIT_COMPONENTS = 20;
+const KIT_TOTAL_IMAGES = 9;
+const KIT_OWN_IMAGES = 1;
 
 // Напоминание о корзине: не раньше часа и не чаще раза в сутки.
 const CART_REMINDER_AFTER_MS = 60 * 60 * 1000;
@@ -1221,6 +1223,7 @@ function buildComponentLookup({
       category: BASE_PRODUCT_CATEGORIES[key] || 'accessories',
       stock: Number.isFinite(stockNum) ? stockNum : 0,
       image: images.length ? String(images[0]) : '',
+      images: images.map(String),
       hidden: hiddenSet.has(key),
       base: true
     });
@@ -1236,6 +1239,7 @@ function buildComponentLookup({
     const stockNum = hasStock ? Number(stockMap[key]) : NaN;
     const overrideImages = Array.isArray(override.images) ? override.images.filter(Boolean) : [];
     const ownImages = Array.isArray(product.images) ? product.images.filter(Boolean) : [];
+    const images = overrideImages.length ? overrideImages : ownImages;
 
     map.set(key, {
       id: key,
@@ -1245,7 +1249,8 @@ function buildComponentLookup({
         : Number(product.price) || 0,
       category: String(product.category || 'accessories'),
       stock: Number.isFinite(stockNum) ? stockNum : Number(product.stock) || 0,
-      image: overrideImages.length ? String(overrideImages[0]) : (ownImages.length ? String(ownImages[0]) : ''),
+      image: images.length ? String(images[0]) : '',
+      images: images.map(String),
       hidden: hiddenSet.has(key),
       base: false
     });
@@ -1317,11 +1322,35 @@ function resolveKits(records, lookup) {
 
       if (!components.length) invalid = true;
 
-      const ownImages = (Array.isArray(kit.images) ? kit.images : [])
+      const storedOwnImages = (Array.isArray(kit.images) ? kit.images : [])
         .map(src => String(src || '').trim())
         .filter(Boolean);
-      const fallbackImage = components.find(component => component.image)?.image || '';
-      const images = ownImages.length ? ownImages : (fallbackImage ? [fallbackImage] : []);
+      const ownCover = storedOwnImages[0] || '';
+      const ownImages = ownCover ? [ownCover] : [];
+
+      // Первое фото — своё (обложка). Остальные до 9 добираем из фото товаров
+      // в составе; дубликаты не повторяем.
+      const componentPhotos = [];
+      components.forEach(component => {
+        if (!component.available) return;
+        const info = lookup.get(String(component.productId));
+        const list = Array.isArray(info?.images) && info.images.length
+          ? info.images
+          : (info?.image ? [info.image] : []);
+
+        list.forEach(src => {
+          const value = String(src || '').trim();
+          if (!value || value === ownCover || componentPhotos.includes(value)) return;
+          componentPhotos.push(value);
+        });
+      });
+
+      const images = ownCover ? [ownCover] : [];
+      componentPhotos.forEach(src => {
+        if (images.length >= KIT_TOTAL_IMAGES) return;
+        if (!images.includes(src)) images.push(src);
+      });
+
       const stock = invalid ? 0 : Math.max(0, Math.min(999, available === Infinity ? 0 : available));
       const badges = Array.isArray(kit.badges)
         ? kit.badges.filter(badge => badge === 'new' || badge === 'hit')
@@ -1347,12 +1376,13 @@ function resolveKits(records, lookup) {
     });
 }
 
-// Фото комплекта: необязательны. Загруженные в KV ID запоминаем в mediaIds,
-// чтобы при удалении комплекта не тронуть фото товаров, которые он использует.
+// Своё фото комплекта — только первое (обложка). Остальные фото берутся из
+// товаров состава при сборке ответа. Загруженные в KV ID запоминаем, чтобы при
+// удалении комплекта не тронуть фото товаров.
 // Сначала проверяем все файлы, и только потом пишем в KV — без «сирот».
 async function prepareKitImages(env, rawImages, origin) {
   const items = Array.isArray(rawImages)
-    ? rawImages.map(value => String(value || '').trim()).filter(Boolean).slice(0, MAX_PRODUCT_IMAGES)
+    ? rawImages.map(value => String(value || '').trim()).filter(Boolean).slice(0, KIT_OWN_IMAGES)
     : [];
   const prepared = [];
 

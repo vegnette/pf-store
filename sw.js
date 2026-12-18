@@ -1,5 +1,5 @@
 /* PF Store service worker: офлайн-оболочка + свежие файлы при сети */
-const CACHE_NAME = 'pf-store-v40';
+const CACHE_NAME = 'pf-store-v41';
 
 const PRECACHE = [
   './',

@@ -43,6 +43,8 @@ const GIFT_LABELS = {
 const NO_PHOTO = './images/no-photo.svg';
 const SORT_MODES = ['popular', 'price-asc', 'price-desc', 'discount', 'new'];
 const MAX_PRODUCT_PHOTOS = 10;
+const KIT_TOTAL_PHOTOS = 9;
+const KIT_OWN_PHOTOS = 1;
 const MAX_VIDEO_UPLOAD_BYTES = 120 * 1024 * 1024;
 // Фиксированная предоплата за бронь — без процентов и комиссий.
 const RESERVATION_DEPOSIT_RUB = 100;
@@ -5438,25 +5440,22 @@ function kitComponentsEditorHtml(components = []) {
 }
 
 function kitPhotosGridHtml(kit = null) {
-  const own = Array.isArray(kit?.ownImages) ? kit.ownImages : [];
-  const fallback = own.length ? '' : (getProductImages(kit || {})[0] || '');
+  const own = Array.isArray(kit?.ownImages) && kit.ownImages[0]
+    ? [String(kit.ownImages[0])]
+    : [];
+
   const ownHtml = own.map(src => `
       <div class="edit-media-item" data-kit-image>
         <img src="${escapeHtml(src)}" alt="" loading="lazy" decoding="async"
              onerror="imageFallback(this)">
         <button type="button" data-kit-image-remove aria-label="Удалить фото">✕</button>
       </div>`).join('');
-  const fallbackHtml = fallback && fallback !== NO_PHOTO ? `
-      <div class="edit-media-item edit-media-item--fallback" title="Фото подтягивается из состава">
-        <img src="${escapeHtml(fallback)}" alt="" loading="lazy" decoding="async"
-             onerror="imageFallback(this)">
-      </div>` : '';
 
   return `
     <div class="edit-media-grid" data-kit-photos>
-      ${ownHtml}${fallbackHtml}
-      <label class="edit-media-add">
-        <input type="file" accept="image/*" multiple data-kit-photos-input>
+      ${ownHtml}
+      <label class="edit-media-add" data-kit-cover-add ${own.length ? 'hidden' : ''}>
+        <input type="file" accept="image/*" data-kit-photos-input>
         <span class="edit-media-plus" aria-hidden="true">＋</span>
       </label>
     </div>`;
@@ -5470,7 +5469,7 @@ function kitCreateFormHtml() {
 
       <div class="edit-media">
         ${kitPhotosGridHtml(null)}
-        <div class="edit-kit-photo-hint">ФОТО КОМПЛЕКТА · НЕОБЯЗАТЕЛЬНО<br>Если не загрузить, возьмём фото первого товара с картинкой.</div>
+        <div class="edit-kit-photo-hint">ФОТО №1 · ВАШЕ<br>Загрузите одно главное фото. Остальные 8 автоматически подтянутся из фото товаров в составе — всего 9.</div>
       </div>
 
       <label class="edit-field edit-field--title">
@@ -5504,6 +5503,11 @@ function kitCreateFormHtml() {
       </div>
 
       ${kitComponentsEditorHtml([])}
+
+      <div class="kit-auto-block">
+        <div class="kit-auto-title">ФОТО ИЗ СОСТАВА · ДО 8</div>
+        <div class="kit-auto-photos" data-kit-auto-photos></div>
+      </div>
 
       <label class="edit-field edit-field--wide">
         <span>ОПИСАНИЕ</span>
@@ -5539,7 +5543,7 @@ function kitEditCardHtml(kit) {
 
       <div class="edit-media">
         ${kitPhotosGridHtml(kit)}
-        <div class="edit-kit-photo-hint">Свои фото необязательны: без них используется фото первого товара с картинкой.</div>
+        <div class="edit-kit-photo-hint">ФОТО №1 · ВАШЕ<br>Остальные 8 автоматически берутся из фото товаров в составе — всего 9.</div>
       </div>
 
       <label class="edit-field edit-field--title">
@@ -5577,6 +5581,11 @@ function kitEditCardHtml(kit) {
       </div>
 
       ${kitComponentsEditorHtml(kit.components)}
+
+      <div class="kit-auto-block">
+        <div class="kit-auto-title">ФОТО ИЗ СОСТАВА · ДО 8</div>
+        <div class="kit-auto-photos" data-kit-auto-photos></div>
+      </div>
 
       <label class="edit-field edit-field--wide">
         <span>ОПИСАНИЕ</span>
@@ -5628,6 +5637,7 @@ function addKitComponent(scope) {
     available: true
   }));
   select.value = '';
+  renderKitAutoPhotos(scope);
 }
 
 function readKitComponents(scope) {
@@ -5706,70 +5716,76 @@ async function handleKitPhotos(input) {
   const grid = scope?.querySelector('[data-kit-photos]');
   if (!grid) return;
 
-  const free = MAX_PRODUCT_PHOTOS - grid.querySelectorAll('[data-kit-image]').length;
-  if (free <= 0) {
-    showToast(`Можно добавить не больше ${MAX_PRODUCT_PHOTOS} фото`, 'error');
+  if (grid.querySelectorAll('[data-kit-image]').length >= KIT_OWN_PHOTOS) {
+    showToast('У комплекта только одно своё фото — №1', 'error');
     input.value = '';
     return;
   }
 
-  const files = Array.from(input.files || []);
-  const selected = files.slice(0, free);
-  if (files.length > free) {
-    showToast(`Можно добавить не больше ${MAX_PRODUCT_PHOTOS} фото`, 'error');
-  }
-
-  for (const file of selected) {
-    if (!file.type.startsWith('image/')) continue;
-    try {
-      const src = await preparePhoto(file);
-      const item = document.createElement('div');
-      item.className = 'edit-media-item';
-      item.dataset.kitImage = '';
-      item.innerHTML = `
-        <img src="${src}" alt="" loading="lazy" decoding="async"
-             onerror="imageFallback(this)">
-        <button type="button" data-kit-image-remove aria-label="Удалить фото">✕</button>`;
-      const addLabel = grid.querySelector('.edit-media-add');
-      if (addLabel) grid.insertBefore(item, addLabel);
-      else grid.appendChild(item);
-      // Подсказка «фото из состава» нужна только пока своих фото нет.
-      grid.querySelector('.edit-media-item--fallback')?.remove();
-    } catch (error) {
-      showToast('Не удалось прочитать фото', 'error');
-    }
-  }
-
+  const file = Array.from(input.files || [])[0];
   input.value = '';
+  if (!file || !file.type.startsWith('image/')) return;
+
+  try {
+    const src = await preparePhoto(file);
+    const item = document.createElement('div');
+    item.className = 'edit-media-item';
+    item.dataset.kitImage = '';
+    item.innerHTML = `
+      <img src="${src}" alt="" loading="lazy" decoding="async"
+           onerror="imageFallback(this)">
+      <button type="button" data-kit-image-remove aria-label="Удалить фото">✕</button>`;
+
+    const addLabel = grid.querySelector('[data-kit-cover-add]');
+    if (addLabel) {
+      grid.insertBefore(item, addLabel);
+      addLabel.hidden = true;
+    } else {
+      grid.appendChild(item);
+    }
+
+    renderKitAutoPhotos(scope);
+  } catch (error) {
+    showToast('Не удалось прочитать фото', 'error');
+  }
 }
 
-// Если менеджер убрал все свои фото комплекта, возвращаем превью фото из
-// состава (как будет на витрине), не сохраняя его в images.
-function syncKitFallbackPreview(scope) {
-  const grid = scope?.querySelector('[data-kit-photos]');
-  if (!grid) return;
+// Остальные 8 фото (или 9, если своё не загружено) показываем из фото товаров
+// в составе. Это только предпросмотр — на сервере они собираются так же.
+function renderKitAutoPhotos(scope) {
+  const container = scope?.querySelector('[data-kit-auto-photos]');
+  if (!container) return;
 
-  const ownCount = grid.querySelectorAll('[data-kit-image]').length;
-  const existing = grid.querySelector('.edit-media-item--fallback');
-  if (ownCount > 0) {
-    existing?.remove();
+  const ownCount = scope.querySelector('[data-kit-photos] [data-kit-image]') ? 1 : 0;
+  const limit = KIT_TOTAL_PHOTOS - ownCount;
+  const componentIds = [...scope.querySelectorAll('[data-kit-component-row]')]
+    .map(row => String(row.dataset.productId || ''));
+
+  const photos = [];
+  componentIds.forEach(id => {
+    const product = products.find(item => String(item.id) === String(id) && !item.kit);
+    if (!product) return;
+    getProductImages(product).forEach(src => {
+      if (!src || src === NO_PHOTO || photos.includes(src)) return;
+      photos.push(src);
+    });
+  });
+
+  const shown = photos.slice(0, limit);
+  if (!shown.length) {
+    container.innerHTML = `<div class="kit-auto-empty">Добавьте товары в составе — их фото появятся здесь (до ${limit} шт.).</div>`;
     return;
   }
-  if (existing) return;
 
-  const kitId = scope.dataset?.kitId;
-  const kit = kits.find(item => String(item.id) === String(kitId));
-  const fallback = (kit?.components || []).find(component => component.image)?.image || '';
-  if (!fallback || fallback === NO_PHOTO) return;
-
-  const html = `
-      <div class="edit-media-item edit-media-item--fallback" title="Фото подтягивается из состава">
-        <img src="${escapeHtml(fallback)}" alt="" loading="lazy" decoding="async"
+  container.innerHTML = `
+    ${shown.map((src, index) => `
+      <div class="edit-media-item edit-media-item--auto" title="Фото ${ownCount + index + 1} — из состава">
+        <img src="${escapeHtml(src)}" alt="" loading="lazy" decoding="async"
              onerror="imageFallback(this)">
-      </div>`;
-  const addLabel = grid.querySelector('.edit-media-add');
-  if (addLabel) addLabel.insertAdjacentHTML('beforebegin', html);
-  else grid.insertAdjacentHTML('afterbegin', html);
+        <span class="kit-auto-num">${ownCount + index + 1}</span>
+      </div>`).join('')}
+    ${shown.length < limit ? `<div class="kit-auto-empty">Ещё ${limit - shown.length} фото не хватает — добавьте товары с фото.</div>` : ''}
+  `;
 }
 
 async function createKitFromForm(button) {
@@ -6149,6 +6165,7 @@ function renderEditList() {
     </section>`;
 
   container.innerHTML = createForm + cards + kitSection;
+  container.querySelectorAll('[data-kit-create], [data-kit-id]').forEach(scope => renderKitAutoPhotos(scope));
   renderPendingPhotos();
   renderPendingVideo();
 
@@ -7558,7 +7575,9 @@ function bindEvents() {
 
     const kitRemoveComponent = event.target.closest('[data-kit-component-remove]');
     if (kitRemoveComponent) {
+      const scope = kitRemoveComponent.closest('[data-kit-create], [data-kit-id]');
       kitRemoveComponent.closest('[data-kit-component-row]')?.remove();
+      if (scope) renderKitAutoPhotos(scope);
       return;
     }
 
@@ -7566,7 +7585,9 @@ function bindEvents() {
     if (kitRemoveImage) {
       const scope = kitRemoveImage.closest('[data-kit-create], [data-kit-id]');
       kitRemoveImage.closest('[data-kit-image]')?.remove();
-      if (scope) syncKitFallbackPreview(scope);
+      const addLabel = scope?.querySelector('[data-kit-cover-add]');
+      if (addLabel) addLabel.hidden = false;
+      if (scope) renderKitAutoPhotos(scope);
       return;
     }
 
