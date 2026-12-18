@@ -194,7 +194,7 @@ const FALLBACK_CUSTOM_PRODUCTS = [
 // Публичные JSON-ответы витрины кешируем на edge, чтобы опрос из приложения
 // и заходы покупателей не жгли квоту KV на каждый запрос.
 const STOREFRONT_CACHE_TTL_SECONDS = 1800;
-const STOREFRONT_CACHE_VERSION = 2;
+const STOREFRONT_CACHE_VERSION = 3;
 const REVIEWS_CACHE_TTL_SECONDS = 600;
 const STOREFRONT_PATHS = ['/catalog', '/overrides', '/stock', '/kits'];
 
@@ -1329,21 +1329,17 @@ function resolveKits(records, lookup) {
       const ownCover = storedOwnImages[0] || '';
       const ownImages = ownCover ? [ownCover] : [];
 
-      // Первое фото — своё (обложка). Остальные до 9 добираем из фото товаров
-      // в составе; дубликаты не повторяем.
+      // Первое фото — своё (обложка). Дальше по одному фото из каждого товара
+      // состава по порядку: второе — от первого товара, третье — от второго и т.д.
       const componentPhotos = [];
       components.forEach(component => {
         if (!component.available) return;
         const info = lookup.get(String(component.productId));
-        const list = Array.isArray(info?.images) && info.images.length
-          ? info.images
-          : (info?.image ? [info.image] : []);
-
-        list.forEach(src => {
-          const value = String(src || '').trim();
-          if (!value || value === ownCover || componentPhotos.includes(value)) return;
-          componentPhotos.push(value);
-        });
+        const first = Array.isArray(info?.images) && info.images.length
+          ? String(info.images[0] || '').trim()
+          : String(info?.image || '').trim();
+        if (!first || first === ownCover || componentPhotos.includes(first)) return;
+        componentPhotos.push(first);
       });
 
       const images = ownCover ? [ownCover] : [];

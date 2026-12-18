@@ -5469,7 +5469,7 @@ function kitCreateFormHtml() {
 
       <div class="edit-media">
         ${kitPhotosGridHtml(null)}
-        <div class="edit-kit-photo-hint">ФОТО №1 · ВАШЕ<br>Загрузите одно главное фото. Остальные 8 автоматически подтянутся из фото товаров в составе — всего 9.</div>
+        <div class="edit-kit-photo-hint">ФОТО №1 · ВАШЕ<br>Загрузите одно главное фото. Дальше по одному фото от каждого товара состава: №2 от первого, №3 от второго и так далее — всего до 9.</div>
       </div>
 
       <label class="edit-field edit-field--title">
@@ -5505,7 +5505,7 @@ function kitCreateFormHtml() {
       ${kitComponentsEditorHtml([])}
 
       <div class="kit-auto-block">
-        <div class="kit-auto-title">ФОТО ИЗ СОСТАВА · ДО 8</div>
+        <div class="kit-auto-title">ФОТО ИЗ СОСТАВА · ПО ОДНОМУ ОТ ТОВАРА</div>
         <div class="kit-auto-photos" data-kit-auto-photos></div>
       </div>
 
@@ -5543,7 +5543,7 @@ function kitEditCardHtml(kit) {
 
       <div class="edit-media">
         ${kitPhotosGridHtml(kit)}
-        <div class="edit-kit-photo-hint">ФОТО №1 · ВАШЕ<br>Остальные 8 автоматически берутся из фото товаров в составе — всего 9.</div>
+        <div class="edit-kit-photo-hint">ФОТО №1 · ВАШЕ<br>Дальше по одному фото от каждого товара состава: №2 от первого, №3 от второго и так далее — всего до 9.</div>
       </div>
 
       <label class="edit-field edit-field--title">
@@ -5583,7 +5583,7 @@ function kitEditCardHtml(kit) {
       ${kitComponentsEditorHtml(kit.components)}
 
       <div class="kit-auto-block">
-        <div class="kit-auto-title">ФОТО ИЗ СОСТАВА · ДО 8</div>
+        <div class="kit-auto-title">ФОТО ИЗ СОСТАВА · ПО ОДНОМУ ОТ ТОВАРА</div>
         <div class="kit-auto-photos" data-kit-auto-photos></div>
       </div>
 
@@ -5765,10 +5765,11 @@ function renderKitAutoPhotos(scope) {
   componentIds.forEach(id => {
     const product = products.find(item => String(item.id) === String(id) && !item.kit);
     if (!product) return;
-    getProductImages(product).forEach(src => {
-      if (!src || src === NO_PHOTO || photos.includes(src)) return;
-      photos.push(src);
-    });
+
+    // Берём только первое фото товара: №2 от первого товара, №3 от второго и т.д.
+    const first = getProductImages(product).find(src => src && src !== NO_PHOTO);
+    if (!first || photos.includes(first)) return;
+    photos.push(first);
   });
 
   const shown = photos.slice(0, limit);
