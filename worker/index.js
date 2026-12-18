@@ -194,6 +194,7 @@ const FALLBACK_CUSTOM_PRODUCTS = [
 // Публичные JSON-ответы витрины кешируем на edge, чтобы опрос из приложения
 // и заходы покупателей не жгли квоту KV на каждый запрос.
 const STOREFRONT_CACHE_TTL_SECONDS = 1800;
+const STOREFRONT_CACHE_VERSION = 2;
 const REVIEWS_CACHE_TTL_SECONDS = 600;
 const STOREFRONT_PATHS = ['/catalog', '/overrides', '/stock', '/kits'];
 
@@ -284,7 +285,7 @@ function json(data, status = 200) {
 
 function storefrontCacheKey(request) {
   const url = new URL(request.url);
-  return new Request(url.origin + url.pathname, { method: 'GET' });
+  return new Request(`${url.origin}${url.pathname}?v=${STOREFRONT_CACHE_VERSION}`, { method: 'GET' });
 }
 
 async function purgeStorefrontCache(origin) {
@@ -293,7 +294,7 @@ async function purgeStorefrontCache(origin) {
 
   await Promise.all(
     STOREFRONT_PATHS.map(path =>
-      cache.delete(new Request(origin + path, { method: 'GET' })).catch(() => {})
+      cache.delete(new Request(`${origin}${path}?v=${STOREFRONT_CACHE_VERSION}`, { method: 'GET' })).catch(() => {})
     )
   );
 }
@@ -390,7 +391,7 @@ async function serveStorefront(request, ctx, env) {
       const res = path === kind
         ? response.clone()
         : new Response(JSON.stringify(payloads[path] || {}), { status: 200, headers });
-      return cache.put(new Request(url.origin + path, { method: 'GET' }), res).catch(() => {});
+      return cache.put(new Request(`${url.origin}${path}?v=${STOREFRONT_CACHE_VERSION}`, { method: 'GET' }), res).catch(() => {});
     });
     const all = Promise.all(puts);
     if (typeof ctx?.waitUntil === 'function') ctx.waitUntil(all);
