@@ -4574,11 +4574,14 @@ function renderProductKitInfo(product) {
   el.innerHTML = `
     <div class="product-kit-title">В СОСТАВЕ КОМПЛЕКТА</div>
     <ul class="product-kit-list">
-      ${components.map(component => `
+      ${components.map(component => {
+        const qty = Math.max(1, Math.round(Number(component.qty) || 1));
+        return `
         <li>
-          <span>${escapeHtml(component.title)}${Number(component.qty) > 1 ? ` × ${component.qty}` : ''}</span>
-          <span class="product-kit-stock">${Number(component.stock) > 0 ? `${Number(component.stock)} шт.` : 'нет в наличии'}</span>
-        </li>`).join('')}
+          <span>${escapeHtml(component.title || 'Товар')}</span>
+          <span class="product-kit-qty">${qty} шт.</span>
+        </li>`;
+      }).join('')}
     </ul>`;
 }
 
@@ -5406,7 +5409,7 @@ function kitComponentRowHtml(component) {
   const available = component.available !== false;
   const stock = Math.max(0, Number(component.stock) || 0);
   const meta = [
-    available ? `${stock} шт.` : 'недоступен',
+    available ? `в наличии: ${stock} шт.` : 'недоступен',
     Number(component.price) > 0 ? formatPrice(Number(component.price)) : ''
   ].filter(Boolean).join(' · ');
   const qty = Math.max(1, Math.min(99, Math.round(Number(component.qty) || 1)));
