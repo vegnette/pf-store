@@ -193,7 +193,8 @@ const FALLBACK_CUSTOM_PRODUCTS = [
 
 // Публичные JSON-ответы витрины кешируем на edge, чтобы опрос из приложения
 // и заходы покупателей не жгли квоту KV на каждый запрос.
-const STOREFRONT_CACHE_TTL_SECONDS = 120;
+const STOREFRONT_CACHE_TTL_SECONDS = 1800;
+const REVIEWS_CACHE_TTL_SECONDS = 600;
 const STOREFRONT_PATHS = ['/catalog', '/overrides', '/stock', '/kits'];
 
 // Комплекты — не отдельный склад, а набор товаров из каталога.
@@ -213,7 +214,7 @@ const RESERVATION_TTL_SECONDS = 7 * 24 * 60 * 60;
 const PICKUP_ADDRESS = 'Барнаул, Павловский тракт, 307к3';
 
 // Рассылка по сегментам: батчами через бесплатный Bot API.
-const BROADCAST_BATCH_SIZE = 20;
+const BROADCAST_BATCH_SIZE = 40;
 const BROADCAST_TTL_SECONDS = 7 * 24 * 60 * 60;
 const BROADCAST_DRAFT_TTL_SECONDS = 60 * 60;
 const BROADCAST_SEGMENTS = [
@@ -397,6 +398,44 @@ async function serveStorefront(request, ctx, env) {
   return response;
 }
 
+async function cachedPublicJson(request, ctx, ttlSeconds, producer) {
+  const cache = typeof caches !== 'undefined' ? caches.default : null;
+  const key = new Request(new URL(request.url).toString(), { method: 'GET' });
+
+  if (cache) {
+    try {
+      const hit = await cache.match(key);
+      if (hit) return hit;
+    } catch (error) {
+      // кеш недоступен — считаем заново
+    }
+  }
+
+  const data = await producer();
+  const response = new Response(JSON.stringify(data), {
+    status: 200,
+    headers: {
+      ...CORS,
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': `public, max-age=0, s-maxage=${ttlSeconds}`
+    }
+  });
+
+  if (cache && typeof ctx?.waitUntil === 'function') {
+    ctx.waitUntil(cache.put(key, response.clone()).catch(() => {}));
+  }
+
+  return response;
+}
+
+async function purgePublicCache(paths) {
+  if (typeof caches === 'undefined') return;
+  const cache = caches.default;
+  await Promise.all(paths.map(path => (
+    cache.delete(new Request(`${WORKER_URL}${path}`, { method: 'GET' })).catch(() => {})
+  )));
+}
+
 function timingSafeEqual(a, b) {
   if (a.length !== b.length) return false;
   let result = 0;
@@ -493,6 +532,31 @@ async function listOrders(env) {
   return orders
     .filter(Boolean)
     .map(order => ({ ...order, status: normalizeStatus(order.status) }));
+}
+
+function userOrdersKey(userId) {
+  return `userorders:${userId}`;
+}
+
+async function addUserOrder(env, userId, orderId) {
+  if (!userId || !orderId) return;
+  const key = userOrdersKey(userId);
+  const stored = await env.ORDERS_KV.get(key, 'json');
+  const ids = Array.isArray(stored) ? stored.map(String) : [];
+  if (!ids.includes(String(orderId))) {
+    ids.push(String(orderId));
+    await env.ORDERS_KV.put(key, JSON.stringify(ids.slice(-100)));
+  }
+}
+
+// Заказы конкретного покупателя по индексу: не читаем все заказы магазина.
+// null означает, что индекса ещё нет (старые заказы).
+async function listUserOrders(env, userId) {
+  const ids = await env.ORDERS_KV.get(userOrdersKey(userId), 'json');
+  if (!Array.isArray(ids)) return null;
+
+  const orders = await Promise.all(ids.map(id => getOrder(env, id)));
+  return orders.filter(Boolean);
 }
 
 async function sendTelegram(env, token, chatId, text, replyMarkup) {
@@ -618,10 +682,18 @@ async function editTelegramMessageAny(env, chatId, messageId, text, replyMarkup)
 
 // Раз в сутки проверяем, что вебхуки обоих ботов смотрят на этот Worker
 // и принимают callback_query. Иначе кнопки «выбрать товар» не доходят.
+let webhookFixedDate = '';
+
 async function ensureTelegramWebhooks(env, origin) {
-  const key = `webhookfix:${new Date().toISOString().slice(0, 10)}`;
+  const dateKey = new Date().toISOString().slice(0, 10);
+  if (webhookFixedDate === dateKey) return;
+
+  const key = `webhookfix:${dateKey}`;
   const fixed = await env.ORDERS_KV.get(key);
-  if (fixed) return;
+  if (fixed) {
+    webhookFixedDate = dateKey;
+    return;
+  }
 
   const webhookUrl = `${origin}/telegram`;
   const payload = {
@@ -687,6 +759,7 @@ async function ensureTelegramWebhooks(env, origin) {
   }), { expirationTtl: 7 * 24 * 60 * 60 });
 
   if (!failed) {
+    webhookFixedDate = dateKey;
     await env.ORDERS_KV.put(key, '1', { expirationTtl: 2 * 24 * 60 * 60 });
   }
 }
@@ -1380,6 +1453,7 @@ async function listProductReviews(env, productId) {
 async function deleteProductReviews(env, productId) {
   const list = await env.ORDERS_KV.list({ prefix: `review:${productId}:` });
   await Promise.all(list.keys.map(key => env.ORDERS_KV.delete(key.name)));
+  await purgePublicCache([`/reviews?product=${productId}`]);
 }
 
 async function deleteReviewById(env, reviewId, productId) {
@@ -1387,6 +1461,7 @@ async function deleteReviewById(env, reviewId, productId) {
   if (!review) return null;
 
   await env.ORDERS_KV.delete(reviewKey(productId, reviewId));
+  await purgePublicCache([`/reviews?product=${productId}`]);
 
   const mediaId = mediaIdFromUrl(review.photo || '');
   if (mediaId) await deleteMedia(env, mediaId);
@@ -2089,6 +2164,7 @@ async function adjustStock(env, productId, delta) {
 
   const next = Math.max(0, Math.min(999, (Number(raw) || 0) + delta));
   await env.ORDERS_KV.put(key, String(next));
+  if (delta) await purgeStorefrontCache(WORKER_URL);
   return next;
 }
 
@@ -2427,10 +2503,20 @@ async function registerBotUser(env, userId, profile = {}) {
   const id = String(userId || '').trim();
   if (!/^\d+$/.test(id)) return;
 
-  await env.ORDERS_KV.put(`user:${id}`, JSON.stringify({
+  const name = String(profile.first_name || '').slice(0, 80);
+  const username = String(profile.username || '').slice(0, 80);
+  const key = `user:${id}`;
+
+  // Не перезаписываем запись на каждое сообщение: чтение дешевле записи KV.
+  const existing = await env.ORDERS_KV.get(key, 'json');
+  if (existing && String(existing.name || '') === name && String(existing.username || '') === username) {
+    return;
+  }
+
+  await env.ORDERS_KV.put(key, JSON.stringify({
     id: Number(id),
-    name: String(profile.first_name || '').slice(0, 80),
-    username: String(profile.username || '').slice(0, 80),
+    name,
+    username,
     at: new Date().toISOString()
   }));
 }
@@ -2916,6 +3002,7 @@ async function savePendingReview(env, reviewId, productId) {
   }
 
   await env.ORDERS_KV.put(reviewKey(review.productId, review.id), JSON.stringify(review));
+  await purgePublicCache([`/reviews?product=${review.productId}`]);
   await env.ORDERS_KV.delete(pendingReviewKey(reviewId));
 
   const managerId = pending.addedBy?.id;
@@ -2938,6 +3025,7 @@ async function setReviewRating(env, reviewId, productId, value) {
 
   review.rating = rating;
   await env.ORDERS_KV.put(reviewKey(productId, reviewId), JSON.stringify(review));
+  await purgePublicCache([`/reviews?product=${productId}`]);
   return { ok: true, review, rating };
 }
 
@@ -3886,17 +3974,19 @@ export default {
       const productId = String(url.searchParams.get('product') || '').trim();
       if (!/^\d{1,12}$/.test(productId)) return json({ reviews: [], count: 0 });
 
-      const reviews = await listProductReviews(env, productId);
-      const rated = reviews.filter(review => Number(review.rating) > 0);
-      const averageRating = rated.length
-        ? Math.round((rated.reduce((sum, review) => sum + Number(review.rating), 0) / rated.length) * 10) / 10
-        : 0;
+      return cachedPublicJson(request, ctx, REVIEWS_CACHE_TTL_SECONDS, async () => {
+        const reviews = await listProductReviews(env, productId);
+        const rated = reviews.filter(review => Number(review.rating) > 0);
+        const averageRating = rated.length
+          ? Math.round((rated.reduce((sum, review) => sum + Number(review.rating), 0) / rated.length) * 10) / 10
+          : 0;
 
-      return json({
-        reviews: reviews.map(publicReview),
-        count: reviews.length,
-        averageRating,
-        ratedCount: rated.length
+        return {
+          reviews: reviews.map(publicReview),
+          count: reviews.length,
+          averageRating,
+          ratedCount: rated.length
+        };
       });
     }
 
@@ -3941,14 +4031,26 @@ export default {
       const user = await verifyAnyBot(initData, env);
       if (!user) return json({ error: 'invalid_init_data' }, 401);
 
-      const orders = await listOrders(env);
-      const visible = isManager(user, env)
-        ? orders
-        : orders.filter(order => !isTestOrder(order) && String(order.user?.id) === String(user.id));
+      const manager = isManager(user, env);
+      let visible;
+
+      if (manager) {
+        visible = await listOrders(env);
+      } else {
+        const indexed = await listUserOrders(env, user.id);
+        if (indexed) {
+          visible = indexed.filter(order => !isTestOrder(order) && String(order.user?.id) === String(user.id));
+        } else {
+          const allOrders = await listOrders(env);
+          visible = allOrders.filter(order => !isTestOrder(order) && String(order.user?.id) === String(user.id));
+          // Создаём индекс один раз, чтобы больше не читать все заказы магазина.
+          await env.ORDERS_KV.put(userOrdersKey(user.id), JSON.stringify(visible.map(order => order.id)));
+        }
+      }
 
       visible.sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
 
-      return json({ orders: visible, manager: isManager(user, env) });
+      return json({ orders: visible, manager });
     }
 
     if (request.method !== 'POST') {
@@ -4923,6 +5025,10 @@ export default {
     }
 
     await putOrder(env, order);
+
+    if (isNew && order.user?.id) {
+      await addUserOrder(env, order.user.id, order.id);
+    }
 
     if (isNew && !manager && !isTestOrder(order)) {
       // Заказ уже сохранён: сбой уведомления или аналитики не должен

@@ -114,7 +114,7 @@ let reviewsModalProduct = null;
 // запросов и записей KV на каждый клик. Сбой аналитики не влияет на магазин.
 const ANALYTICS_TRACK_URL = ORDERS_ENDPOINT ? `${ORDERS_ENDPOINT}/track` : '';
 const ANALYTICS_VISITOR_KEY = 'pf_visitor_id';
-const ANALYTICS_FLUSH_DELAY = 6000;
+const ANALYTICS_FLUSH_DELAY = 15000;
 const ANALYTICS_MAX_QUEUE = 60;
 const analyticsQueue = [];
 const analyticsRecent = new Map();
@@ -740,6 +740,13 @@ function syncFavoritesToWorker() {
   const initData = ensureTelegramApp()?.initData || '';
   if (!initData) return;
 
+  const payload = JSON.stringify(favorites);
+  try {
+    if (localStorage.getItem('pf_favorites_synced') === payload) return;
+  } catch (error) {
+    // localStorage недоступен — просто синхронизируем
+  }
+
   clearTimeout(favoritesSyncTimer);
   favoritesSyncTimer = setTimeout(() => {
     fetch(ORDERS_ENDPOINT, {
@@ -747,10 +754,18 @@ function syncFavoritesToWorker() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ type: 'favorites', ids: favorites, initData }),
       keepalive: true
+    }).then(response => {
+      if (response.ok) {
+        try {
+          localStorage.setItem('pf_favorites_synced', payload);
+        } catch (error) {
+          // ignore
+        }
+      }
     }).catch(() => {
       // синхронизация не должна мешать покупкам
     });
-  }, 900);
+  }, 3000);
 }
 
 function notifyManagerAboutFavorites(event, product) {
@@ -1457,7 +1472,7 @@ let cartSyncTimer = null;
 function scheduleCartSync() {
   if (!ORDERS_ENDPOINT) return;
   if (cartSyncTimer) clearTimeout(cartSyncTimer);
-  cartSyncTimer = setTimeout(syncCartToWorker, 1500);
+  cartSyncTimer = setTimeout(syncCartToWorker, 5000);
 }
 
 async function syncCartToWorker() {
@@ -1465,16 +1480,26 @@ async function syncCartToWorker() {
   const initData = ensureTelegramApp()?.initData || '';
   if (!ORDERS_ENDPOINT || !initData) return;
 
+  const items = cart.map(item => ({ id: String(item.id), qty: Number(item.qty) || 1 }));
+  const payload = JSON.stringify(items);
+
   try {
-    await fetch(ORDERS_ENDPOINT, {
+    // Не пишем в KV одно и то же состояние корзины повторно.
+    if (localStorage.getItem('pf_cart_synced') === payload) return;
+
+    const response = await fetch(ORDERS_ENDPOINT, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        type: 'cart',
-        initData,
-        items: cart.map(item => ({ id: String(item.id), qty: Number(item.qty) || 1 }))
-      })
+      body: JSON.stringify({ type: 'cart', initData, items })
     });
+
+    if (response.ok) {
+      try {
+        localStorage.setItem('pf_cart_synced', payload);
+      } catch (error) {
+        // ignore
+      }
+    }
   } catch (error) {
     // напоминание — не критичная функция
   }
@@ -3739,12 +3764,12 @@ async function fetchProductReviews(productId, { force = false } = {}) {
   return request;
 }
 
-function refreshProductReviews(productId) {
+function refreshProductReviews(productId, { force = true } = {}) {
   const key = String(productId);
   const cached = productReviews.get(key);
   updateProductReviewsButton(key, Array.isArray(cached) ? cached.length : 0);
 
-  fetchProductReviews(key, { force: true }).then(reviews => {
+  fetchProductReviews(key, { force }).then(reviews => {
     updateProductReviewsButton(key, reviews.length);
 
     if (
@@ -4102,6 +4127,9 @@ function openAnalytics() {
 // ИНБОКС И ИСТОРИЯ ДЕЙСТВИЙ (МЕНЕДЖЕР)
 // ============================================================
 
+let inboxFetchedAt = 0;
+let inboxLoading = false;
+
 function inboxTime(value) {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return '';
@@ -4216,7 +4244,7 @@ function renderManagerInbox(data) {
   `;
 }
 
-async function loadManagerInbox() {
+async function loadManagerInbox(force = false) {
   const grid = document.getElementById('inboxGrid');
   if (!grid || !isManager) return;
 
@@ -4225,6 +4253,11 @@ async function loadManagerInbox() {
     return;
   }
 
+  // Не дёргаем Worker чаще раза в 15 секунд: кнопка «Обновить» делает force.
+  if (!force && grid.dataset.loaded === '1' && Date.now() - Number(inboxFetchedAt) < 15000) return;
+  if (inboxLoading) return;
+
+  inboxLoading = true;
   grid.innerHTML = '<div class="inbox-loading">Загружаем…</div>';
 
   try {
@@ -4232,8 +4265,12 @@ async function loadManagerInbox() {
     const response = await fetch(`${ORDERS_ENDPOINT}/inbox?initData=${initData}`, { cache: 'no-store' });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     renderManagerInbox(await response.json());
+    inboxFetchedAt = Date.now();
+    grid.dataset.loaded = '1';
   } catch (error) {
     grid.innerHTML = '<div class="inbox-empty">Не удалось загрузить инбокс.</div>';
+  } finally {
+    inboxLoading = false;
   }
 }
 
@@ -4430,7 +4467,7 @@ function openProduct(id) {
 
   const reviewsBtn = document.getElementById('productReviewsBtn');
   if (reviewsBtn) reviewsBtn.onclick = () => openProductReviews(product);
-  refreshProductReviews(product.id);
+  refreshProductReviews(product.id, { force: false });
 
   const reserveBtn = document.getElementById('reserveBtn');
   const reserveHint = document.getElementById('reserveHint');
@@ -7805,7 +7842,7 @@ function bindEvents() {
   document.getElementById('openAnalyticsBtn')?.addEventListener('click', openAnalytics);
   document.getElementById('closeHistory')?.addEventListener('click', () => closeModal('historyModal'));
   document.getElementById('openHistoryBtn')?.addEventListener('click', openHistory);
-  document.getElementById('inboxRefreshBtn')?.addEventListener('click', loadManagerInbox);
+  document.getElementById('inboxRefreshBtn')?.addEventListener('click', () => loadManagerInbox(true));
   document.getElementById('inboxGrid')?.addEventListener('click', event => {
     if (event.target.closest('[data-inbox-orders]')) {
       openOrders();
@@ -8226,7 +8263,6 @@ document.addEventListener('DOMContentLoaded', () => {
   initTelegramBanner();
   initPwa();
   initAnalytics();
-  scheduleCartSync();
   initSearchMotion();
   initTrustMarquee();
   initCardSpotlight();
