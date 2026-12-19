@@ -52,7 +52,7 @@
   <link rel="icon" type="image/png" href="./images/favicon.png">
   <link rel="apple-touch-icon" sizes="180x180" href="./images/favicon.png">
   <script src="https://telegram.org/js/telegram-web-app.js" defer></script>
-  <link rel="stylesheet" href="style.css?v=46">
+  <link rel="stylesheet" href="style.css?v=47">
 </head>
 <body>
 
@@ -635,7 +635,35 @@
           </div>
           <button type="button" class="inbox-refresh" data-pf-refresh>Обновить</button>
         </div>
-        <p class="pf-section-sub">Пост для Telegram, объявление для Авито, сторис, сценарий клипа с субтитрами и ссылки с метками источника — бесплатно, без внешних сервисов.</p>
+        <p class="pf-section-sub">Нейросеть напишет пост по вашему шаблону, а обычный генератор соберёт пост для Telegram, объявление для Авито, сторис, сценарий клипа с субтитрами и ссылки с метками источника — бесплатно.</p>
+        <div class="pf-card pf-ai-card">
+          <div class="pf-card-title">Нейросеть по шаблону</div>
+          <p class="pf-card-sub">Загрузите или вставьте шаблон поста, напишите запрос своими словами — нейросеть напишет готовый пост в том же стиле. Шаблон сохраняется в панели.</p>
+          <div class="pf-ai-template-head">
+            <label class="pf-file-btn">
+              <input type="file" id="pfTemplateFile" accept=".txt,.md,text/plain,text/markdown">
+              <span>ЗАГРУЗИТЬ ШАБЛОН</span>
+            </label>
+            <span class="pf-card-sub" id="pfTemplateFileName"></span>
+            <button type="button" class="pf-btn pf-btn--small" id="pfTemplateSave">СОХРАНИТЬ ШАБЛОН</button>
+          </div>
+          <label class="pf-field pf-field--wide"><span>ШАБЛОН ПОСТА</span>
+            <textarea id="pfTemplateText" rows="9" maxlength="4000" placeholder="Вставьте пример поста, по которому нужно писать новые"></textarea>
+          </label>
+          <label class="pf-field pf-field--wide"><span>ЗАПРОС ДЛЯ НЕЙРОСЕТИ</span>
+            <textarea id="pfAiPrompt" rows="5" maxlength="2000" placeholder="Например: сделали комплекты, как раз перед новым годом. Теперь вместо 4400 за часы и наушники будет 4000 — и нам проще считать, и вам дешевле."></textarea>
+          </label>
+          <div class="pf-actions">
+            <button type="button" class="pf-btn pf-btn--primary" id="pfAiGenerate">НАПИСАТЬ ПОСТ НЕЙРОСЕТЬЮ</button>
+            <button type="button" class="pf-btn" id="pfAiFillProduct">ЗАПОЛНИТЬ ИЗ ТОВАРА</button>
+            <button type="button" class="pf-btn" id="pfAiCopy" disabled>КОПИРОВАТЬ</button>
+            <button type="button" class="pf-btn" id="pfAiToPlan" disabled>В КАЛЕНДАРЬ</button>
+          </div>
+          <div id="pfAiStatus" class="pf-card-sub pf-ai-status">Нейросеть: Cloudflare Workers AI · бесплатный дневной лимит</div>
+          <label class="pf-field pf-field--wide"><span>РЕЗУЛЬТАТ (МОЖНО ОТРЕДАКТИРОВАТЬ)</span>
+            <textarea id="pfAiResult" rows="9" maxlength="4000" placeholder="Здесь появится готовый пост"></textarea>
+          </label>
+        </div>
         <div id="pfContentGenerator" class="pf-content-gen">
           <div class="pf-loading">Загружаем товары…</div>
         </div>
@@ -1137,6 +1165,6 @@
 
   <div class="toast-container" id="toastContainer" aria-live="polite" aria-atomic="false"></div>
   
-  <script src="script.js?v=46" defer></script>
+  <script src="script.js?v=47" defer></script>
 </body>
 </html>

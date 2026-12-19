@@ -9,6 +9,12 @@ compatibility_date = "2025-01-01"
 binding = "ORDERS_KV"
 id = "3ed4e74283f24d14bd41fc81fde40fba"
 
+# Бесплатный дневной лимит Workers AI (10 000 neurons/day):
+# генерация Telegram-постов по шаблону. При недоступности ИИ панель
+# использует обычный шаблонный генератор.
+[ai]
+binding = "AI"
+
 # ID менеджеров можно задать здесь (проще для старта),
 # либо секретом: npx wrangler secret put MANAGER_IDS
 [vars]

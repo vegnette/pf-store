@@ -4465,7 +4465,12 @@ function pfErrorMessage(error) {
     already_processed: 'Бронь уже обработана',
     out_of_stock: 'Товар уже распродан',
     not_active: 'Бронь не активна',
-    kit_cost_derived: 'Закупка комплекта считается по составу'
+    kit_cost_derived: 'Закупка комплекта считается по составу',
+    prompt_required: 'Напишите запрос для нейросети',
+    template_required: 'Загрузите или вставьте шаблон поста',
+    ai_unavailable: 'Нейросеть пока не подключена на Worker',
+    ai_failed: 'Нейросеть не ответила — попробуйте ещё раз',
+    ai_empty: 'Нейросеть вернула пустой ответ'
   };
   return labels[error?.code] || 'Не удалось выполнить действие';
 }
@@ -4787,6 +4792,222 @@ function generateProductContent(product, source, productLink) {
   ].join('\n');
 
   return { telegram: tgLines.join('\n'), avito, story, reel, link, source };
+}
+
+function syncPfTemplateFromPanel(data) {
+  const input = document.getElementById('pfTemplateText');
+  if (!input) return;
+  const saved = String(data?.settings?.tgTemplate || '').trim();
+  if (!input.value.trim() && saved) input.value = saved;
+}
+
+function setPfAiStatus(text, busy = false) {
+  const el = document.getElementById('pfAiStatus');
+  if (!el) return;
+  el.textContent = text;
+  el.classList.toggle('is-busy', Boolean(busy));
+}
+
+function updatePfAiButtons() {
+  const result = String(document.getElementById('pfAiResult')?.value || '').trim();
+  const copyBtn = document.getElementById('pfAiCopy');
+  const planBtn = document.getElementById('pfAiToPlan');
+  if (copyBtn) copyBtn.disabled = !result;
+  if (planBtn) planBtn.disabled = !result;
+}
+
+function setPfAiResult(text) {
+  const result = document.getElementById('pfAiResult');
+  if (result) result.value = String(text || '');
+  updatePfAiButtons();
+}
+
+async function handlePfTemplateFile(input) {
+  const file = input?.files?.[0];
+  if (!file) return;
+
+  if (file.size > 200 * 1024) {
+    showToast('Файл шаблона больше 200 КБ — выберите текстовый файл', 'error');
+    input.value = '';
+    return;
+  }
+
+  try {
+    let text = await file.text();
+    text = String(text || '').replace(/\r\n/g, '\n').trim();
+    if (!text) {
+      showToast('Файл пустой', 'error');
+      input.value = '';
+      return;
+    }
+    const truncated = text.length > 4000;
+    text = text.slice(0, 4000);
+    const templateInput = document.getElementById('pfTemplateText');
+    if (templateInput) templateInput.value = text;
+    const nameEl = document.getElementById('pfTemplateFileName');
+    if (nameEl) nameEl.textContent = `${file.name}${truncated ? ' · обрезано до 4000 символов' : ''}`;
+    showToast(truncated ? 'Шаблон загружен (текст обрезан до 4000 символов)' : 'Шаблон загружен', 'success');
+    playSound('success');
+    triggerHaptic('success');
+  } catch (error) {
+    showToast('Не удалось прочитать файл шаблона', 'error');
+  } finally {
+    input.value = '';
+  }
+}
+
+async function savePfTemplate() {
+  const input = document.getElementById('pfTemplateText');
+  const button = document.getElementById('pfTemplateSave');
+  if (!input || !ORDERS_ENDPOINT) return;
+  const template = String(input.value || '').trim().slice(0, 4000);
+  if (!template) {
+    showToast('Вставьте или загрузите шаблон поста', 'error');
+    input.focus();
+    return;
+  }
+  if (button) {
+    button.disabled = true;
+    button.textContent = 'СОХРАНЯЕМ…';
+  }
+  try {
+    const data = await pfApiPost({ type: 'settings', tgTemplate: template });
+    if (managerPanelData) {
+      managerPanelData.settings = { ...(managerPanelData.settings || {}), ...(data.settings || {}) };
+    }
+    showToast('Шаблон сохранён', 'success');
+    playSound('success');
+    triggerHaptic('success');
+    setPfAiStatus('Шаблон сохранён — нейросеть будет писать посты по нему');
+  } catch (error) {
+    showToast(pfErrorMessage(error), 'error');
+  } finally {
+    if (button) {
+      button.disabled = false;
+      button.textContent = 'СОХРАНИТЬ ШАБЛОН';
+    }
+  }
+}
+
+function fillPfAiPromptFromProduct() {
+  const select = document.getElementById('pfContentProduct');
+  const product = products.find(item => String(item.id) === String(select?.value || pfContentProductId))
+    || (managerPanelData?.products || []).find(item => String(item.id) === String(select?.value || pfContentProductId));
+  const promptInput = document.getElementById('pfAiPrompt');
+  if (!product || !promptInput) {
+    showToast('Сначала выберите товар в генераторе ниже', 'error');
+    return;
+  }
+
+  const price = Number(product.price) || 0;
+  const oldPrice = Number(product.oldPrice) || 0;
+  const gift = String(product.gift_short || product.gift_desc || '').replace('🎁', '').trim();
+  const kitParts = product.kit ? (product.components || []).map(item => `${item.title} × ${item.qty || 1}`).join(' + ') : '';
+  const desc = String(product.desc || '').replace(/\s+/g, ' ').trim().slice(0, 300);
+
+  const lines = [
+    product.kit
+      ? `Сделали новый комплект: ${product.title}.`
+      : `Сделали новый товар: ${product.title}.`,
+    oldPrice > price && price > 0
+      ? `Теперь вместо ${oldPrice}₽ будет ${price}₽ — выгода ${oldPrice - price}₽.`
+      : (price > 0 ? `Цена: ${price}₽.` : ''),
+    kitParts ? `В комплекте: ${kitParts}.` : '',
+    gift ? `Подарок: ${gift}.` : '',
+    desc ? `${desc}.` : '',
+    'Напиши пост для Telegram в стиле шаблона.'
+  ].filter(Boolean);
+
+  promptInput.value = lines.join('\n');
+  promptInput.focus();
+  showToast('Запрос заполнен из товара — можно дополнить', 'success');
+  playSound('tap');
+  triggerHaptic('selection');
+}
+
+async function generateAiPost() {
+  const templateInput = document.getElementById('pfTemplateText');
+  const promptInput = document.getElementById('pfAiPrompt');
+  const resultInput = document.getElementById('pfAiResult');
+  const button = document.getElementById('pfAiGenerate');
+  if (!templateInput || !promptInput || !resultInput || !ORDERS_ENDPOINT) return;
+
+  const template = String(templateInput.value || '').trim().slice(0, 4000);
+  const prompt = String(promptInput.value || '').trim().slice(0, 2000);
+
+  if (!template) {
+    showToast('Загрузите или вставьте шаблон поста', 'error');
+    templateInput.focus();
+    return;
+  }
+  if (prompt.length < 3) {
+    showToast('Напишите запрос для нейросети', 'error');
+    promptInput.focus();
+    return;
+  }
+
+  const productId = String(document.getElementById('pfContentProduct')?.value || pfContentProductId || '');
+  if (button) {
+    button.disabled = true;
+    button.textContent = 'ПИШЕМ ПОСТ…';
+  }
+  setPfAiStatus('Нейросеть пишет пост по шаблону…', true);
+
+  try {
+    const data = await pfApiPost({ type: 'content-ai', template, prompt, productId });
+    if (!data?.text) {
+      const error = new Error('empty');
+      error.code = 'ai_empty';
+      throw error;
+    }
+    setPfAiResult(data.text);
+    setPfAiStatus(`Готово · ${data.model || 'нейросеть'} · текст можно отредактировать`);
+    showToast('Пост готов!', 'success');
+    playSound('success');
+    triggerHaptic('success');
+  } catch (error) {
+    const aiError = ['ai_unavailable', 'ai_failed', 'ai_empty'].includes(error?.code);
+    const product = products.find(item => String(item.id) === String(productId))
+      || (managerPanelData?.products || []).find(item => String(item.id) === String(productId));
+
+    if (aiError && product) {
+      const fallback = generateProductContent(product, channelSourceInputValue());
+      setPfAiResult(fallback.telegram);
+      setPfAiStatus('Нейросеть недоступна — собрали обычный пост по товару. Его можно отредактировать.');
+      showToast('ИИ недоступен — использован обычный генератор', 'error');
+    } else if (aiError) {
+      setPfAiStatus('Нейросеть недоступна. Попробуйте позже или выберите товар для обычного поста.');
+      showToast(pfErrorMessage(error), 'error');
+    } else {
+      setPfAiStatus('');
+      showToast(pfErrorMessage(error), 'error');
+    }
+  } finally {
+    if (button) {
+      button.disabled = false;
+      button.textContent = 'НАПИСАТЬ ПОСТ НЕЙРОСЕТЬЮ';
+    }
+    document.getElementById('pfAiStatus')?.classList.remove('is-busy');
+  }
+}
+
+function moveAiPostToPlan() {
+  const result = String(document.getElementById('pfAiResult')?.value || '').trim();
+  if (!result) {
+    showToast('Сначала сгенерируйте пост', 'error');
+    return;
+  }
+  const titleInput = document.getElementById('pfPlanTitle');
+  const textInput = document.getElementById('pfPlanText');
+  const kindInput = document.getElementById('pfPlanKind');
+  const product = products.find(item => String(item.id) === String(pfContentProductId));
+  if (titleInput) titleInput.value = product?.title || 'Пост для Telegram';
+  if (textInput) textInput.value = result.slice(0, 3000);
+  if (kindInput) kindInput.value = 'post';
+  document.getElementById('pfPlanDate')?.focus();
+  showToast('Пост перенесён в календарь — выберите дату и время', 'success');
+  playSound('tap');
+  triggerHaptic('selection');
 }
 
 function renderPfContentTexts() {
@@ -5258,6 +5479,7 @@ async function fetchManagerPanel(force = false) {
     renderPfContentPlan(data);
     renderPfMoney(data);
     renderPfSettings(data);
+    syncPfTemplateFromPanel(data);
     updateCostInputsFromPanel();
     return data;
   } catch (error) {
@@ -5310,6 +5532,7 @@ function setPfTab(tab, force = false) {
       if (next === 'customers') renderPfCustomers(managerPanelData);
       if (next === 'reservations') renderPfReservations(managerPanelData);
       if (next === 'content') {
+        syncPfTemplateFromPanel(managerPanelData);
         renderPfContentGenerator(managerPanelData);
         renderPfContentPlan(managerPanelData);
       }
@@ -5350,6 +5573,35 @@ function initPfTabs() {
 
   const viewEdit = document.getElementById('view-edit');
   viewEdit?.addEventListener('click', async event => {
+    if (event.target.closest('#pfAiGenerate')) {
+      generateAiPost();
+      return;
+    }
+    if (event.target.closest('#pfAiFillProduct')) {
+      fillPfAiPromptFromProduct();
+      return;
+    }
+    if (event.target.closest('#pfTemplateSave')) {
+      savePfTemplate();
+      return;
+    }
+    if (event.target.closest('#pfAiCopy')) {
+      const text = String(document.getElementById('pfAiResult')?.value || '').trim();
+      if (!text) return;
+      try {
+        await copyText(text);
+        showToast('Пост скопирован', 'success');
+        triggerHaptic('success');
+      } catch (error) {
+        showToast('Не удалось скопировать', 'error');
+      }
+      return;
+    }
+    if (event.target.closest('#pfAiToPlan')) {
+      moveAiPostToPlan();
+      return;
+    }
+
     const copyBtn = event.target.closest('[data-copy-target]');
     if (copyBtn) {
       const target = document.getElementById(copyBtn.dataset.copyTarget);
@@ -5431,6 +5683,10 @@ function initPfTabs() {
 
   viewEdit?.addEventListener('change', event => {
     const target = event.target;
+    if (target.id === 'pfTemplateFile') {
+      handlePfTemplateFile(target);
+      return;
+    }
     if (target.matches('[data-setting-toggle]')) {
       savePfSettings();
       return;
@@ -5447,6 +5703,15 @@ function initPfTabs() {
 
   viewEdit?.addEventListener('input', event => {
     const target = event.target;
+    if (target.id === 'pfAiResult') {
+      updatePfAiButtons();
+      return;
+    }
+    if (target.id === 'pfTemplateText') {
+      const nameEl = document.getElementById('pfTemplateFileName');
+      if (nameEl) nameEl.textContent = '';
+      return;
+    }
     if (target.id === 'pfContentSource') {
       renderPfContentTexts();
       return;

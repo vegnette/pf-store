@@ -225,10 +225,28 @@ const MAX_COST_RUB = 1000000;
 const MAX_CRM_NOTE = 1000;
 const MAX_CRM_TAGS = 10;
 const MAX_CONTENT_TEXT = 3000;
+const MAX_CONTENT_TEMPLATE = 4000;
+const MAX_AI_PROMPT = 2000;
 const BOT_USERNAME = 'PF_Store22_bot';
+
+// Шаблон Telegram-поста по умолчанию. Менеджер может заменить его в ПФ Панели.
+const DEFAULT_TG_TEMPLATE = `PF Store на связи 👀
+
+🎄 Собрали новогодние комплекты — и это выгодно!
+
+Вместо 4400₽ за наушники + часы теперь 4000₽.
+
+Вам дешевле, нам считать удобнее 😄
+
+Отличный вариант, чтобы закрыть сразу два подарка одним заказом.
+
+📌 Все ссылки и наличие — в закрепе канала.
+💬 Вопросы: @PF_Store_manager`;
+
 const PANEL_SETTINGS_DEFAULT = {
   upsellEnabled: true,
-  faqEnabled: true
+  faqEnabled: true,
+  tgTemplate: DEFAULT_TG_TEMPLATE
 };
 
 // Рассылка по сегментам: батчами через бесплатный Bot API.
@@ -2064,6 +2082,117 @@ async function getPanelSettings(env) {
   };
 }
 
+function extractAiText(payload) {
+  let raw = '';
+  if (typeof payload === 'string') raw = payload;
+  else if (payload && typeof payload === 'object') {
+    raw = payload.response
+      ?? payload.result?.response
+      ?? payload.choices?.[0]?.message?.content
+      ?? payload.output_text
+      ?? (typeof payload.result === 'string' ? payload.result : '');
+  }
+  if (typeof raw !== 'string') return '';
+  return raw
+    .replace(/^```(?:text|markdown)?\s*/i, '')
+    .replace(/```\s*$/i, '')
+    .replace(/^["«]([\s\S]*)["»]$/, '$1')
+    .trim()
+    .slice(0, 4000);
+}
+
+async function buildContentProductContext(env, productId) {
+  const id = String(productId || '').trim();
+  if (!/^\d{1,12}$/.test(id)) return '';
+
+  const [custom, override, kit] = await Promise.all([
+    env.ORDERS_KV.get(customKey(id), 'json'),
+    env.ORDERS_KV.get(productKey(id), 'json'),
+    env.ORDERS_KV.get(kitKey(id), 'json')
+  ]);
+
+  let title = '';
+  let price = 0;
+  let oldPrice = 0;
+  let desc = '';
+  let gift = '';
+
+  if (kit) {
+    title = String(kit.title || '');
+    price = Number(kit.price) || 0;
+    oldPrice = Number(kit.oldPrice) || 0;
+    desc = String(kit.desc || '');
+  } else if (custom) {
+    title = String(custom.title || '');
+    price = Number(custom.price) || 0;
+    oldPrice = Number(custom.oldPrice) || 0;
+    desc = String(custom.desc || '');
+    gift = String(custom.gift_short || custom.gift_desc || '');
+  } else if (BASE_PRODUCT_TITLES[id] || override) {
+    title = String(override?.title || BASE_PRODUCT_TITLES[id] || '');
+    price = Number(override?.price) || Number(BASE_PRICES[id]) || 0;
+    oldPrice = Number(override?.oldPrice) || 0;
+    desc = String(override?.desc || '');
+    gift = String(override?.gift_short || override?.gift_desc || '');
+  }
+
+  if (!title) return '';
+
+  const lines = [
+    `Товар: ${title}`,
+    price > 0 ? `Цена: ${formatMoney(price)}` : '',
+    oldPrice > price && price > 0 ? `Старая цена: ${formatMoney(oldPrice)} (выгода ${formatMoney(oldPrice - price)})` : '',
+    gift ? `Подарок: ${gift.replace('🎁', '').trim()}` : '',
+    desc ? `Описание: ${desc.replace(/\s+/g, ' ').slice(0, 900)}` : ''
+  ].filter(Boolean);
+  return lines.join('\n');
+}
+
+async function generateTelegramPostWithAi(env, { template, prompt, productId }) {
+  if (!env.AI || typeof env.AI.run !== 'function') return { error: 'ai_unavailable' };
+
+  const context = await buildContentProductContext(env, productId);
+  const systemPrompt = [
+    'Ты — опытный копирайтер Telegram-канала магазина гаджетов PF Store.',
+    'Напиши один готовый пост для Telegram по образцу (шаблону) менеджера и фактам из запроса.',
+    'Правила:',
+    '- Строго сохраняй структуру, тон, оформление и длину абзацев шаблона: приветствие, эмодзи, короткие абзацы, выгода, финальные строки с закрепом и контактом.',
+    '- Используй только факты из запроса и данных товара. Не придумывай цены, скидки, ссылки, даты, характеристики и обещания.',
+    '- Если в запросе есть старая и новая цена — понятно покажи выгоду.',
+    '- Не добавляй markdown-разметку, заголовки #, пояснения, список вариантов и кавычки вокруг всего текста.',
+    '- Пиши на русском, живо и по-человечески, как в шаблоне.',
+    '- Верни только текст готового поста.'
+  ].join('\n');
+
+  const userPrompt = [
+    `ШАБЛОН:\n${String(template || '').slice(0, MAX_CONTENT_TEMPLATE)}`,
+    '',
+    `ЗАПРОС:\n${String(prompt || '').slice(0, MAX_AI_PROMPT)}`,
+    context ? `\nДАННЫЕ ТОВАРА:\n${context}` : ''
+  ].join('\n');
+
+  const models = ['@cf/meta/llama-3.1-8b-instruct', '@cf/meta/llama-3.2-3b-instruct'];
+
+  for (const model of models) {
+    try {
+      const response = await env.AI.run(model, {
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt }
+        ],
+        max_tokens: 800,
+        temperature: 0.7
+      });
+      const text = extractAiText(response);
+      if (text.length >= 20) return { text, model };
+    } catch (error) {
+      console.error('content_ai_model_failed', model, String(error?.message || error));
+    }
+  }
+
+  return { error: 'ai_failed' };
+}
+
 // Пишем уведомление о снижении цены тем, у кого товар в избранном.
 async function notifyFavoriters(env, productId, title, previousPrice, nextPrice) {
   if (!Number.isFinite(Number(previousPrice)) || Number(previousPrice) <= Number(nextPrice)) return 0;
@@ -3094,6 +3223,16 @@ async function buildDiagnostics(env, origin) {
     label: 'Кеш витрины',
     status: 'ok',
     detail: `Версия v${STOREFRONT_CACHE_VERSION} · TTL ${Math.round(STOREFRONT_CACHE_TTL_SECONDS / 60)} мин`
+  });
+
+  const aiReady = Boolean(env.AI && typeof env.AI.run === 'function');
+  checks.push({
+    key: 'ai',
+    label: 'Нейросеть для постов',
+    status: aiReady ? 'ok' : 'warn',
+    detail: aiReady
+      ? 'Cloudflare Workers AI подключён · бесплатный дневной лимит'
+      : 'Не подключён — работает обычный генератор по товару'
   });
 
   checks.push({
@@ -5267,12 +5406,18 @@ export default {
       const next = { ...current };
       if (typeof body.upsellEnabled === 'boolean') next.upsellEnabled = body.upsellEnabled;
       if (typeof body.faqEnabled === 'boolean') next.faqEnabled = body.faqEnabled;
+      const templateUpdated = typeof body.tgTemplate === 'string';
+      if (templateUpdated) {
+        next.tgTemplate = body.tgTemplate.trim().slice(0, MAX_CONTENT_TEMPLATE);
+      }
       await env.ORDERS_KV.put(settingsKey(), JSON.stringify(next));
       await logManagerAction(
         env,
         user,
         'settings',
-        `Настройки: апсейл ${next.upsellEnabled ? 'вкл' : 'выкл'}, автоответы ${next.faqEnabled ? 'вкл' : 'выкл'}`
+        templateUpdated && body.upsellEnabled === undefined && body.faqEnabled === undefined
+          ? 'Обновил шаблон Telegram-постов'
+          : `Настройки: апсейл ${next.upsellEnabled ? 'вкл' : 'выкл'}, автоответы ${next.faqEnabled ? 'вкл' : 'выкл'}${templateUpdated ? ', шаблон постов' : ''}`
       );
       return json({ ok: true, settings: next });
     }
@@ -5319,6 +5464,28 @@ export default {
         `CRM клиента ${userId}: ${tags.length ? `теги ${tags.join(', ')}` : 'заметка'}`
       );
       return json({ ok: true, customer: record });
+    }
+
+    // Генерация Telegram-поста нейросетью по загруженному шаблону и запросу.
+    // Использует бесплатный дневной лимит Cloudflare Workers AI.
+    if (body.type === 'content-ai') {
+      if (!manager) return json({ error: 'manager_only' }, 403);
+
+      const prompt = String(body.prompt || '').trim().slice(0, MAX_AI_PROMPT);
+      if (prompt.length < 3) return json({ error: 'prompt_required' }, 400);
+
+      const settings = await getPanelSettings(env);
+      const template = String(
+        body.template !== undefined ? body.template : (settings.tgTemplate || DEFAULT_TG_TEMPLATE)
+      ).trim().slice(0, MAX_CONTENT_TEMPLATE);
+      if (!template) return json({ error: 'template_required' }, 400);
+
+      const productId = /^\d{1,12}$/.test(String(body.productId || '')) ? String(body.productId) : '';
+      const generated = await generateTelegramPostWithAi(env, { template, prompt, productId });
+      if (generated.error) return json({ error: generated.error }, generated.error === 'ai_unavailable' ? 503 : 502);
+
+      await logManagerAction(env, user, 'content', 'Сгенерировал Telegram-пост нейросетью по шаблону');
+      return json({ ok: true, text: generated.text, model: generated.model });
     }
 
     // Контент-календарь: запланированная публикация/напоминание менеджеру.
