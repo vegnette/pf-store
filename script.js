@@ -78,7 +78,7 @@ let currentUser = null;
 let cart = [];
 let favorites = safeLoadFavorites();
 let sortMode = localStorage.getItem('pf_sort') || 'popular';
-let filters = { priceMin: null, priceMax: null, inStockOnly: false };
+let filters = { priceMin: null, priceMax: null, inStockOnly: false, kitsOnly: false };
 let hasShownQtyDiscountToast = false;
 let currentProductId = null;
 let confirmCallback = null;
@@ -3225,6 +3225,7 @@ function applyKitsToProducts() {
   const base = products.filter(product => !product.kit);
   const validKits = kits.filter(kit => !kit.invalid).map(kit => ({ ...kit }));
   products = [...base, ...validKits];
+  refreshKitFilterOption();
   reconcileCart();
 }
 
@@ -3258,6 +3259,43 @@ function kitSummary(product) {
   return components
     .map(component => `${component.title || `Товар #${component.productId}`}${Number(component.qty) > 1 ? ` × ${component.qty}` : ''}`)
     .join(' + ');
+}
+
+// Сколько стоят товары комплекта по отдельности (по актуальным ценам витрины).
+// Если у какого-то товара нет цены, выгоду не показываем — лучше промолчать,
+// чем нарисовать покупателю неверную экономию.
+function kitComponentsTotal(product) {
+  const components = Array.isArray(product?.components) ? product.components : [];
+  if (!components.length) return 0;
+
+  let total = 0;
+  for (const component of components) {
+    const price = Number(component?.price) || 0;
+    if (!Number.isFinite(price) || price <= 0) return 0;
+    const qty = Math.max(1, Math.min(99, Math.round(Number(component?.qty) || 1)));
+    total += Math.round(price) * qty;
+  }
+  return total;
+}
+
+function kitSavings(product) {
+  if (!product?.kit) return 0;
+  const total = kitComponentsTotal(product);
+  const price = Math.max(0, Math.round(Number(product.price) || 0));
+  return total > price ? total - price : 0;
+}
+
+function refreshKitFilterOption() {
+  const group = document.getElementById('kitsOnlyGroup');
+  const checkbox = document.getElementById('kitsOnly');
+  const hasKits = products.some(product => Boolean(product.kit));
+
+  if (group) group.hidden = !hasKits;
+  if (!hasKits && filters.kitsOnly) {
+    filters.kitsOnly = false;
+    if (checkbox) checkbox.checked = false;
+    updateFilterBadge();
+  }
 }
 
 function updateCategoryVisibility() {
@@ -3396,6 +3434,7 @@ function getFilteredProducts() {
   if (filters.priceMin != null) list = list.filter(p => Number(p.price) >= filters.priceMin);
   if (filters.priceMax != null) list = list.filter(p => Number(p.price) <= filters.priceMax);
   if (filters.inStockOnly) list = list.filter(p => Number(p.stock) > 0);
+  if (filters.kitsOnly) list = list.filter(p => Boolean(p.kit));
 
   list.sort((a, b) => {
     switch (sortMode) {
@@ -3442,8 +3481,9 @@ function buildProductCard(product, options = {}) {
               aria-label="${escapeHtml(color.name || color.hex)}"></span>`).join('')}</div>`
     : '';
   const kitSummaryText = product.kit ? kitSummary(product) : '';
+  const kitSave = product.kit ? kitSavings(product) : 0;
   const kitHtml = product.kit
-    ? `<div class="card-kit" title="${escapeHtml(kitSummaryText)}">${escapeHtml(kitSummaryText || 'Набор из товаров каталога')}</div>`
+    ? `<div class="card-kit" title="${escapeHtml(kitSummaryText)}">${escapeHtml(kitSummaryText || 'Набор из товаров каталога')}</div>${kitSave > 0 ? `<div class="card-kit-save">Выгода ${formatPrice(kitSave)}</div>` : ''}`
     : '';
 
   let stockHtml;
@@ -3652,6 +3692,7 @@ function updateFilterBadge() {
   if (filters.priceMin != null) count++;
   if (filters.priceMax != null) count++;
   if (filters.inStockOnly) count++;
+  if (filters.kitsOnly) count++;
 
   badge.hidden = count === 0;
   badge.textContent = count;
@@ -3659,19 +3700,21 @@ function updateFilterBadge() {
 }
 
 function resetAllFilters() {
-  filters = { priceMin: null, priceMax: null, inStockOnly: false };
+  filters = { priceMin: null, priceMax: null, inStockOnly: false, kitsOnly: false };
   currentCategory = 'all';
   searchQuery = '';
 
   const priceMin = document.getElementById('priceMin');
   const priceMax = document.getElementById('priceMax');
   const inStockOnly = document.getElementById('inStockOnly');
+  const kitsOnly = document.getElementById('kitsOnly');
   const searchInput = document.getElementById('searchInput');
   const searchClear = document.getElementById('searchClear');
 
   if (priceMin) priceMin.value = '';
   if (priceMax) priceMax.value = '';
   if (inStockOnly) inStockOnly.checked = false;
+  if (kitsOnly) kitsOnly.checked = false;
   if (searchInput) searchInput.value = '';
   if (searchClear) searchClear.classList.remove('active');
 
@@ -4561,15 +4604,63 @@ function openProduct(id) {
 
 function renderProductKitInfo(product) {
   const el = document.getElementById('productKitInfo');
-  if (!el) return;
+  const linksEl = document.getElementById('productKitLinks');
 
   if (!product?.kit) {
-    el.hidden = true;
-    el.innerHTML = '';
+    if (el) {
+      el.hidden = true;
+      el.innerHTML = '';
+    }
+
+    // Обычный товар: если он входит в готовый комплект, предлагаем готовый
+    // набор — это перелинковка витрины и повод купить больше одного товара.
+    if (linksEl) {
+      const productId = String(product?.id ?? '');
+      const matching = productId
+        ? products.filter(item => item.kit && !item.invalid && Number(item.stock) > 0 &&
+            (Array.isArray(item.components) ? item.components : []).some(component => String(component.productId) === productId))
+        : [];
+
+      if (!matching.length) {
+        linksEl.hidden = true;
+        linksEl.innerHTML = '';
+      } else {
+        const anySavings = matching.some(item => kitSavings(item) > 0);
+        linksEl.hidden = false;
+        linksEl.innerHTML = `
+          <div class="product-kit-title">${anySavings ? 'ВЫГОДНЕЕ В КОМПЛЕКТЕ' : 'ЕСТЬ В КОМПЛЕКТЕ'}</div>
+          <div class="product-kit-links">
+            ${matching.map(item => {
+              const save = kitSavings(item);
+              const meta = [formatPrice(item.price), save > 0 ? `выгода ${formatPrice(save)}` : ''].filter(Boolean).join(' · ');
+              return `
+                <button type="button" class="product-kit-link" data-open-kit="${escapeHtml(String(item.id))}">
+                  <span class="product-kit-link-title">${escapeHtml(item.title)}</span>
+                  <span class="product-kit-link-meta">${escapeHtml(meta)}</span>
+                </button>`;
+            }).join('')}
+          </div>`;
+      }
+    }
     return;
   }
 
+  if (linksEl) {
+    linksEl.hidden = true;
+    linksEl.innerHTML = '';
+  }
+  if (!el) return;
+
   const components = Array.isArray(product.components) ? product.components : [];
+  const componentsTotal = kitComponentsTotal(product);
+  const savings = kitSavings(product);
+  const benefitHtml = savings > 0
+    ? `<div class="product-kit-total">
+         <span>По отдельности: ${formatPrice(componentsTotal)}</span>
+         <b>Выгода ${formatPrice(savings)}</b>
+       </div>`
+    : '';
+
   el.hidden = false;
   el.innerHTML = `
     <div class="product-kit-title">В СОСТАВЕ КОМПЛЕКТА</div>
@@ -4582,7 +4673,8 @@ function renderProductKitInfo(product) {
           <span class="product-kit-qty">${qty} шт.</span>
         </li>`;
       }).join('')}
-    </ul>`;
+    </ul>
+    ${benefitHtml}`;
 }
 
 function renderProductStock(product) {
@@ -5597,6 +5689,7 @@ function kitEditCardHtml(kit) {
 
       <div class="edit-actions">
         <button type="button" class="edit-save" data-kit-save>СОХРАНИТЬ</button>
+        <button type="button" class="edit-duplicate" data-kit-duplicate>КОПИРОВАТЬ</button>
         <button type="button" class="edit-delete" data-kit-delete>УДАЛИТЬ</button>
         <span class="edit-status" data-kit-status></span>
       </div>
@@ -5959,6 +6052,120 @@ async function deleteKit(button) {
   } finally {
     button.disabled = false;
   }
+}
+
+// «Копировать» у комплекта: переносим поля, состав и своё фото в форму
+// нового комплекта. Фото товаров из состава подтянутся сами, а своё фото
+// превращаем в data URL, чтобы у копии в KV был отдельный файл.
+async function cloneKitToCreateForm(button) {
+  const card = button.closest('[data-kit-id]');
+  const kitId = String(card?.dataset.kitId || '').trim();
+  const kit = kits.find(item => String(item.id) === kitId);
+  const scope = document.querySelector('[data-kit-create]');
+  if (!kit || !scope) return;
+
+  const field = name => scope.querySelector(`[data-kit-field="${name}"]`);
+  const titleField = field('title');
+
+  button.disabled = true;
+  let skipped = 0;
+  let photoSkipped = false;
+
+  try {
+    if (titleField) titleField.value = `Копия: ${kit.title}`.slice(0, 120).trim();
+    if (field('price')) field('price').value = String(Number(kit.price) || 0);
+    if (field('oldPrice')) field('oldPrice').value = String(Number(kit.oldPrice) || 0);
+    if (field('desc')) field('desc').value = String(kit.desc || '');
+    if (field('category')) {
+      field('category').value = CATEGORY_LABELS[kit.category] ? kit.category : 'accessories';
+    }
+
+    const kitBadges = Array.isArray(kit.badges) ? kit.badges : [];
+    scope.querySelectorAll('[data-kit-badge]').forEach(input => {
+      input.checked = kitBadges.includes(input.value);
+    });
+
+    const list = scope.querySelector('[data-kit-components]');
+    if (list) list.innerHTML = '';
+    (Array.isArray(kit.components) ? kit.components : []).forEach(component => {
+      const product = products.find(item => !item.kit && String(item.id) === String(component.productId));
+      if (!product || !list) {
+        skipped += 1;
+        return;
+      }
+      list.insertAdjacentHTML('beforeend', kitComponentRowHtml({
+        productId: product.id,
+        qty: Math.max(1, Math.min(99, Math.round(Number(component.qty) || 1))),
+        title: product.title,
+        price: product.price,
+        stock: product.stock,
+        available: true
+      }));
+    });
+
+    const grid = scope.querySelector('[data-kit-photos]');
+    const addLabel = scope.querySelector('[data-kit-cover-add]');
+    if (grid) {
+      grid.querySelectorAll('[data-kit-image]').forEach(item => item.remove());
+      if (addLabel) addLabel.hidden = false;
+
+      const own = Array.isArray(kit.ownImages) ? String(kit.ownImages[0] || '') : '';
+      if (own) {
+        let src = /^data:image\//i.test(own) ? own : '';
+        if (!src) {
+          try {
+            const response = await fetch(own, { cache: 'force-cache' });
+            if (response.ok) {
+              const blob = await response.blob();
+              if (blob.type.startsWith('image/')) src = await fileToDataUrl(blob);
+            }
+          } catch (error) {
+            src = '';
+          }
+        }
+
+        if (src) {
+          const item = document.createElement('div');
+          item.className = 'edit-media-item';
+          item.dataset.kitImage = '';
+          item.innerHTML = `
+            <img src="${src}" alt="" loading="lazy" decoding="async"
+                 onerror="imageFallback(this)">
+            <button type="button" data-kit-image-remove aria-label="Удалить фото">✕</button>`;
+          if (addLabel) {
+            grid.insertBefore(item, addLabel);
+            addLabel.hidden = true;
+          } else {
+            grid.appendChild(item);
+          }
+        } else {
+          photoSkipped = true;
+        }
+      }
+    }
+  } finally {
+    button.disabled = false;
+  }
+
+  renderKitAutoPhotos(scope);
+  const statusEl = scope.querySelector('[data-kit-status]');
+  const notices = [];
+  if (skipped) notices.push(`из состава недоступно: ${skipped}`);
+  if (photoSkipped) notices.push('своё фото не скопировано — загрузите заново');
+  if (statusEl) {
+    statusEl.textContent = notices.length
+      ? `${notices.join('; ')} — проверьте копию`
+      : `Заполнено из комплекта #${kit.id} — проверьте и добавьте`;
+  }
+
+  scope.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'start' });
+  setTimeout(() => titleField?.focus({ preventScroll: true }), 350);
+  playSound('tap');
+  triggerHaptic('selection');
+  showToast(
+    notices.length ? 'Копия неполная — проверьте форму' : 'Комплект скопирован в форму нового',
+    notices.length ? 'error' : 'success'
+  );
 }
 
 function renderEditList() {
@@ -7556,6 +7763,12 @@ function bindEvents() {
       return;
     }
 
+    const kitDuplicateButton = event.target.closest('[data-kit-duplicate]');
+    if (kitDuplicateButton) {
+      cloneKitToCreateForm(kitDuplicateButton);
+      return;
+    }
+
     const kitDeleteButton = event.target.closest('[data-kit-delete]');
     if (kitDeleteButton) {
       const card = kitDeleteButton.closest('[data-kit-id]');
@@ -7963,6 +8176,17 @@ function bindEvents() {
     openProduct(Number(card.dataset.similar));
   });
 
+  // Переход из обычного товара в комплект, в который он входит
+  document.getElementById('productKitLinks')?.addEventListener('click', event => {
+    const button = event.target.closest('[data-open-kit]');
+    if (!button) return;
+    const kit = products.find(item => item.kit && String(item.id) === String(button.dataset.openKit));
+    if (!kit) return;
+    playSound('tap');
+    triggerHaptic('selection');
+    openProduct(kit.id);
+  });
+
   // Установка приложения
   document.getElementById('profileInstallBtn')?.addEventListener('click', promptInstall);
 
@@ -7973,12 +8197,14 @@ function bindEvents() {
     const priceMin = document.getElementById('priceMin');
     const priceMax = document.getElementById('priceMax');
     const inStockOnly = document.getElementById('inStockOnly');
+    const kitsOnly = document.getElementById('kitsOnly');
 
     if (priceMin) priceMin.value = '';
     if (priceMax) priceMax.value = '';
     if (inStockOnly) inStockOnly.checked = false;
+    if (kitsOnly) kitsOnly.checked = false;
 
-    filters = { priceMin: null, priceMax: null, inStockOnly: false };
+    filters = { priceMin: null, priceMax: null, inStockOnly: false, kitsOnly: false };
     updateFilterBadge();
     renderCatalog();
     closeModal('filterModal');
@@ -7988,6 +8214,7 @@ function bindEvents() {
     const priceMin = document.getElementById('priceMin');
     const priceMax = document.getElementById('priceMax');
     const inStockOnly = document.getElementById('inStockOnly');
+    const kitsOnly = document.getElementById('kitsOnly');
 
     const minValue = priceMin ? parseFloat(priceMin.value) : NaN;
     const maxValue = priceMax ? parseFloat(priceMax.value) : NaN;
@@ -8002,6 +8229,7 @@ function bindEvents() {
     }
 
     filters.inStockOnly = Boolean(inStockOnly?.checked);
+    filters.kitsOnly = Boolean(kitsOnly?.checked) && products.some(product => Boolean(product.kit));
 
     updateFilterBadge();
     renderCatalog();

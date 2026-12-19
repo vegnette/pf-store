@@ -709,6 +709,7 @@
         </div>
         <div id="productStock" class="product-stock-status"></div>
         <div class="product-kit" id="productKitInfo" hidden></div>
+        <div class="product-kit product-kit--links" id="productKitLinks" hidden></div>
         <div class="product-gift" id="productGift" hidden></div>
         <div class="product-actions">
           <button class="btn-primary" id="addToCart">В КОРЗИНУ</button>
@@ -971,6 +972,11 @@
         <div class="filter-group">
           <label style="display:flex; align-items:center; gap:8px; cursor:pointer;">
             <input type="checkbox" id="inStockOnly" style="width:16px; height:16px;"> ТОЛЬКО В НАЛИЧИИ
+          </label>
+        </div>
+        <div class="filter-group" id="kitsOnlyGroup" hidden>
+          <label style="display:flex; align-items:center; gap:8px; cursor:pointer;">
+            <input type="checkbox" id="kitsOnly" style="width:16px; height:16px;"> ТОЛЬКО КОМПЛЕКТЫ
           </label>
         </div>
       </div>
