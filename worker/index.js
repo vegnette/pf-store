@@ -210,11 +210,26 @@ const CART_REMINDER_AFTER_MS = 60 * 60 * 1000;
 const CART_REMINDER_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 const CART_TTL_SECONDS = 7 * 24 * 60 * 60;
 
-// Бронь: фиксированная предоплата 100 ₽ переводом менеджеру, держим 2 часа.
-const RESERVATION_TTL_MS = 2 * 60 * 60 * 1000;
+// Бронь: фиксированная предоплата 100 ₽ переводом менеджеру, держим 24 часа.
+const RESERVATION_TTL_MS = 24 * 60 * 60 * 1000;
 const RESERVATION_DEPOSIT_RUB = 100;
 const RESERVATION_TTL_SECONDS = 7 * 24 * 60 * 60;
 const PICKUP_ADDRESS = 'Барнаул, Павловский тракт, 307к3';
+
+// Гарантия и напоминания: 14 дней с момента получения, бот пишет за 2 дня.
+const WARRANTY_DAYS = 14;
+const WARRANTY_REMINDER_DAYS = 2;
+const WARRANTY_TTL_SECONDS = 60 * 24 * 60 * 60;
+const CONTENT_PLAN_TTL_SECONDS = 180 * 24 * 60 * 60;
+const MAX_COST_RUB = 1000000;
+const MAX_CRM_NOTE = 1000;
+const MAX_CRM_TAGS = 10;
+const MAX_CONTENT_TEXT = 3000;
+const BOT_USERNAME = 'PF_Store22_bot';
+const PANEL_SETTINGS_DEFAULT = {
+  upsellEnabled: true,
+  faqEnabled: true
+};
 
 // Рассылка по сегментам: батчами через бесплатный Bot API.
 const BROADCAST_BATCH_SIZE = 40;
@@ -241,6 +256,7 @@ const NEW_ORDER_COOLDOWN_MS = 90 * 1000;
 // дневной агрегат `stats:<дата>`. Это дешевле, чем писать в KV на каждый клик,
 // и не хранит ничего лишнего: только счётчики и обезличенные ID посетителей.
 const ANALYTICS_EVENTS = [
+  'page_open',
   'product_view',
   'add_to_cart',
   'checkout_start',
@@ -251,6 +267,7 @@ const ANALYTICS_EVENTS = [
 ];
 const FUNNEL_STAGES = ['view', 'cart', 'checkout', 'order'];
 const ANALYTICS_STAGE_BY_EVENT = {
+  page_open: '',
   product_view: 'view',
   add_to_cart: 'cart',
   checkout_start: 'checkout'
@@ -822,12 +839,17 @@ async function notifyBuyer(env, order, status) {
   const message = messages[next];
   if (!message) return false;
 
+  const warrantyLine = next === 'received' && order.warrantyUntil
+    ? `Гарантия ${WARRANTY_DAYS} дней — до ${formatBarnaulDate(order.warrantyUntil)}.`
+    : '';
+
   const text = [
     ...message,
     '',
     `Сумма: ${formatMoney(order.total)}`,
+    warrantyLine,
     'Статус всегда доступен в магазине.'
-  ].join('\n');
+  ].filter(Boolean).join('\n');
 
   return sendTelegram(env, managerToken(env), chatId, text, {
     inline_keyboard: [[{ text: '📦 Мои заказы', web_app: { url: `${STORE_URL}?view=orders` } }]]
@@ -852,6 +874,9 @@ function applyOrderStatus(order, status, by = 'manager') {
   if (next === 'received') {
     if (!order.deliveredAt) order.deliveredAt = now;
     if (!order.receivedAt) order.receivedAt = now;
+    if (!order.warrantyUntil) {
+      order.warrantyUntil = new Date(new Date(order.receivedAt).getTime() + WARRANTY_DAYS * 24 * 60 * 60 * 1000).toISOString();
+    }
   }
 
   return previous;
@@ -1984,6 +2009,61 @@ function broadcastDraftKey(userId) {
   return `broadcastdraft:${userId}`;
 }
 
+function costKey(productId) {
+  return `cost:${productId}`;
+}
+
+function crmKey(userId) {
+  return `crm:${userId}`;
+}
+
+function contentKey(id) {
+  return `content:${id}`;
+}
+
+function settingsKey() {
+  return 'settings:panel';
+}
+
+function warrantyKey(id) {
+  return `warranty:${id}`;
+}
+
+function parseCost(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < 0 || num > MAX_COST_RUB) return null;
+  return Math.round(num);
+}
+
+async function getCostMap(env) {
+  try {
+    const list = await env.ORDERS_KV.list({ prefix: 'cost:' });
+    const entries = await Promise.all(list.keys.map(async key => {
+      const value = parseCost(await env.ORDERS_KV.get(key.name));
+      return [key.name.slice('cost:'.length), value];
+    }));
+    return Object.fromEntries(entries.filter(([, value]) => value !== null));
+  } catch (error) {
+    console.warn('cost_map_fallback', String(error?.message || error));
+    return {};
+  }
+}
+
+async function setProductCost(env, productId, value) {
+  const cost = parseCost(value);
+  if (cost === null) return null;
+  await env.ORDERS_KV.put(costKey(productId), String(cost));
+  return cost;
+}
+
+async function getPanelSettings(env) {
+  const stored = await env.ORDERS_KV.get(settingsKey(), 'json').catch(() => null);
+  return {
+    ...PANEL_SETTINGS_DEFAULT,
+    ...(stored && typeof stored === 'object' ? stored : {})
+  };
+}
+
 // Пишем уведомление о снижении цены тем, у кого товар в избранном.
 async function notifyFavoriters(env, productId, title, previousPrice, nextPrice) {
   if (!Number.isFinite(Number(previousPrice)) || Number(previousPrice) <= Number(nextPrice)) return 0;
@@ -2177,11 +2257,35 @@ async function sendCartReminders(env) {
 // --- БРОНИ И РАССЫЛКИ ---
 
 function formatBarnaulTime(value) {
-  const shifted = new Date(Number(value) + 7 * 60 * 60 * 1000);
+  const ms = typeof value === 'number' ? value : new Date(value || 0).getTime();
+  if (!Number.isFinite(ms)) return '—';
+  const shifted = new Date(ms + 7 * 60 * 60 * 1000);
   return [
     String(shifted.getUTCHours()).padStart(2, '0'),
     String(shifted.getUTCMinutes()).padStart(2, '0')
   ].join(':');
+}
+
+function formatBarnaulDateTime(value) {
+  const ms = typeof value === 'number' ? value : new Date(value || 0).getTime();
+  if (!Number.isFinite(ms)) return '—';
+  const shifted = new Date(ms + 7 * 60 * 60 * 1000);
+  return [
+    String(shifted.getUTCDate()).padStart(2, '0'),
+    String(shifted.getUTCMonth() + 1).padStart(2, '0'),
+    `${formatBarnaulTime(ms)}`
+  ].join('.');
+}
+
+function formatBarnaulDate(value) {
+  const ms = typeof value === 'number' ? value : new Date(value || 0).getTime();
+  if (!Number.isFinite(ms)) return '—';
+  const shifted = new Date(ms + 7 * 60 * 60 * 1000);
+  return [
+    String(shifted.getUTCDate()).padStart(2, '0'),
+    String(shifted.getUTCMonth() + 1).padStart(2, '0'),
+    shifted.getUTCFullYear()
+  ].join('.');
 }
 
 async function adjustStock(env, productId, delta) {
@@ -2196,6 +2300,7 @@ async function adjustStock(env, productId, delta) {
 }
 
 // Снимаем просроченные брони и возвращаем товар в наличие.
+// Заявка без подтверждения живёт 24 часа; активная бронь — 24 часа с оплаты.
 async function releaseExpiredReservations(env) {
   const list = await env.ORDERS_KV.list({ prefix: 'reserve:' });
   if (!list.keys.length) return 0;
@@ -2205,13 +2310,19 @@ async function releaseExpiredReservations(env) {
 
   for (const key of list.keys) {
     const reservation = await env.ORDERS_KV.get(key.name, 'json');
-    if (!reservation || reservation.status !== 'active') continue;
+    if (!reservation || !['pending', 'active'].includes(reservation.status)) continue;
 
-    const expiresAt = new Date(reservation.expiresAt || 0).getTime();
+    const expiresAt = reservation.status === 'active'
+      ? new Date(reservation.expiresAt || 0).getTime()
+      : new Date(reservation.createdAt || 0).getTime() + RESERVATION_TTL_MS;
     if (!Number.isFinite(expiresAt) || expiresAt > now) continue;
 
-    await adjustStock(env, reservation.productId, 1);
+    const wasActive = reservation.status === 'active';
+    if (wasActive) {
+      await adjustStock(env, reservation.productId, 1);
+    }
     reservation.status = 'expired';
+    reservation.expiredAt = new Date().toISOString();
     await env.ORDERS_KV.put(key.name, JSON.stringify(reservation), {
       expirationTtl: RESERVATION_TTL_SECONDS
     });
@@ -2219,14 +2330,16 @@ async function releaseExpiredReservations(env) {
     await sendTelegramAny(
       env,
       reservation.user?.id,
-      `⌛ Бронь на «${reservation.productTitle}» истекла в ${formatBarnaulTime(expiresAt)}. Предоплату вернёт менеджер.`
+      wasActive
+        ? `⌛ Бронь на «${reservation.productTitle}» истекла в ${formatBarnaulTime(expiresAt)}. Предоплату вернёт менеджер.`
+        : `⌛ Заявка на бронь «${reservation.productTitle}» истекла. Если товар ещё нужен — оформите бронь снова.`
     );
 
     if (reservation.managerChatId) {
       await sendTelegramAny(
         env,
         reservation.managerChatId,
-        `⌛ Бронь истекла: ${reservation.productTitle} — ${reservation.user?.name || 'клиент'}. Товар снова в наличии.`
+        `⌛ Бронь истекла: ${reservation.productTitle} — ${reservation.user?.name || 'клиент'}.${wasActive ? ' Товар снова в наличии.' : ''}`
       );
     }
 
@@ -2525,6 +2638,478 @@ async function buildManagerInbox(env) {
   };
 }
 
+// --- ПФ ПАНЕЛЬ: КЛИЕНТЫ, ФИНАНСЫ, БРОНИ, КОНТЕНТ, ДИАГНОСТИКА ---
+
+async function readJsonEntries(env, prefix) {
+  const list = await env.ORDERS_KV.list({ prefix });
+  const items = await Promise.all(list.keys.map(key => env.ORDERS_KV.get(key.name, 'json')));
+  return list.keys.map((key, index) => ({ key: key.name, value: items[index] })).filter(item => item.value);
+}
+
+const CRM_TAGS_DEFAULT = ['vip', 'постоянный', 'новый', 'опт', 'отзыв', 'долг'];
+
+function normalizeCrmTags(raw) {
+  const list = Array.isArray(raw) ? raw : String(raw || '').split(',');
+  const seen = new Set();
+  const tags = [];
+  list.forEach(tag => {
+    const value = String(tag || '').replace(/[#,]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 30);
+    if (!value) return;
+    const key = value.toLowerCase();
+    if (seen.has(key) || tags.length >= MAX_CRM_TAGS) return;
+    seen.add(key);
+    tags.push(value);
+  });
+  return tags;
+}
+
+async function buildCustomersList(env, orders) {
+  const map = new Map();
+  const ensure = id => {
+    const key = String(id);
+    let customer = map.get(key);
+    if (!customer) {
+      customer = {
+        id: key,
+        name: '',
+        username: '',
+        phone: '',
+        orders: 0,
+        canceled: 0,
+        total: 0,
+        lastOrderAt: null,
+        lastItems: [],
+        tags: [],
+        note: '',
+        favoritesCount: 0,
+        warrantyUntil: null
+      };
+      map.set(key, customer);
+    }
+    return customer;
+  };
+
+  const sortedOrders = [...orders].sort((a, b) => new Date(a.createdAt || 0) - new Date(b.createdAt || 0));
+  sortedOrders.forEach(order => {
+    if (!order || isTestOrder(order)) return;
+    const id = String(order.user?.id || '');
+    if (!/^\d{1,20}$/.test(id)) return;
+    const customer = ensure(id);
+    const name = order.customer?.name
+      || [order.user?.first_name, order.user?.last_name].filter(Boolean).join(' ')
+      || '';
+    if (name) customer.name = name;
+    if (order.user?.username) customer.username = String(order.user.username);
+    if (order.customer?.phone) customer.phone = String(order.customer.phone);
+    const status = normalizeStatus(order.status);
+    if (status === 'canceled') {
+      customer.canceled += 1;
+    } else {
+      customer.orders += 1;
+      customer.total += Number(order.total) || 0;
+    }
+    const at = order.createdAt || order.updatedAt || null;
+    if (at && (!customer.lastOrderAt || new Date(at) >= new Date(customer.lastOrderAt))) {
+      customer.lastOrderAt = at;
+      customer.lastItems = (order.items || []).slice(0, 5).map(item => String(item.title || 'Товар'));
+    }
+    if (order.warrantyUntil && (!customer.warrantyUntil || new Date(order.warrantyUntil) > new Date(customer.warrantyUntil))) {
+      customer.warrantyUntil = order.warrantyUntil;
+    }
+  });
+
+  const users = await readJsonEntries(env, 'user:');
+  users.forEach(({ key, value }) => {
+    const id = key.slice('user:'.length);
+    if (!/^\d{1,20}$/.test(id)) return;
+    const customer = ensure(id);
+    const profile = value || {};
+    const name = [profile.name, profile.first_name, profile.last_name].filter(Boolean).join(' ').trim();
+    if (name && !customer.name) customer.name = name;
+    if (profile.username && !customer.username) customer.username = String(profile.username);
+  });
+
+  const crmRecords = await readJsonEntries(env, 'crm:');
+  crmRecords.forEach(({ key, value }) => {
+    const id = key.slice('crm:'.length);
+    if (!/^\d{1,20}$/.test(id)) return;
+    const customer = ensure(id);
+    customer.tags = normalizeCrmTags(value?.tags);
+    customer.note = String(value?.note || '').slice(0, MAX_CRM_NOTE);
+    customer.crmUpdatedAt = value?.updatedAt || null;
+  });
+
+  const favorites = await readJsonEntries(env, 'fav:');
+  favorites.forEach(({ key, value }) => {
+    const id = key.slice('fav:'.length);
+    if (!/^\d{1,20}$/.test(id)) return;
+    const customer = ensure(id);
+    customer.favoritesCount = Array.isArray(value?.ids) ? value.ids.length : 0;
+    if (!customer.name && value?.name) customer.name = String(value.name);
+    if (!customer.username && value?.username) customer.username = String(value.username);
+  });
+
+  return [...map.values()]
+    .map(customer => ({
+      ...customer,
+      name: customer.name || (customer.username ? `@${customer.username}` : `Клиент ${customer.id}`)
+    }))
+    .sort((a, b) => (
+      new Date(b.lastOrderAt || 0) - new Date(a.lastOrderAt || 0)
+      || b.total - a.total
+      || String(a.id).localeCompare(String(b.id))
+    ))
+    .slice(0, 150);
+}
+
+async function collectReservations(env) {
+  const entries = await readJsonEntries(env, 'reserve:');
+  const now = Date.now();
+  return entries
+    .map(({ value }) => value)
+    .filter(item => item && ['pending', 'active'].includes(item.status))
+    .sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0))
+    .slice(0, 100)
+    .map(item => {
+      const createdMs = new Date(item.createdAt || 0).getTime();
+      const expiresAt = item.status === 'active'
+        ? item.expiresAt
+        : new Date(createdMs + RESERVATION_TTL_MS).toISOString();
+      const leftMs = new Date(expiresAt).getTime() - now;
+      return {
+        id: item.id,
+        productId: item.productId,
+        productTitle: item.productTitle || 'Товар',
+        price: Number(item.price) || 0,
+        deposit: Number(item.deposit) || 0,
+        status: item.status,
+        createdAt: item.createdAt,
+        expiresAt,
+        hoursLeft: Math.max(0, Math.round((leftMs / (60 * 60 * 1000)) * 10) / 10),
+        user: {
+          id: item.user?.id || '',
+          name: item.user?.name || 'Клиент',
+          username: item.user?.username || ''
+        }
+      };
+    });
+}
+
+async function collectWarranties(env) {
+  const entries = await readJsonEntries(env, 'warranty:');
+  const now = Date.now();
+  return entries
+    .map(({ value }) => value)
+    .filter(record => record && record.until)
+    .map(record => {
+      const untilMs = new Date(record.until).getTime();
+      return {
+        id: record.id,
+        userId: record.userId,
+        titles: Array.isArray(record.titles) ? record.titles : [],
+        until: record.until,
+        remindedAt: record.remindedAt || null,
+        daysLeft: Number.isFinite(untilMs) ? Math.ceil((untilMs - now) / (24 * 60 * 60 * 1000)) : 0
+      };
+    })
+    .filter(record => new Date(record.until).getTime() >= now - 7 * 24 * 60 * 60 * 1000)
+    .sort((a, b) => new Date(a.until) - new Date(b.until))
+    .slice(0, 100);
+}
+
+async function collectContentPlan(env) {
+  const entries = await readJsonEntries(env, 'content:');
+  return entries
+    .map(({ value }) => value)
+    .filter(item => item && item.id)
+    .sort((a, b) => new Date(a.remindAt || 0) - new Date(b.remindAt || 0))
+    .slice(0, 120);
+}
+
+function financeSummary(list) {
+  const active = list.filter(order => normalizeStatus(order.status) !== 'canceled');
+  const revenue = active.reduce((sum, order) => sum + (Number(order.total) || 0), 0);
+  const cost = active.reduce((sum, order) => sum + (Number(order._cost) || 0), 0);
+  const profit = revenue - cost;
+  return {
+    orders: active.length,
+    revenue: Math.round(revenue),
+    cost: Math.round(cost),
+    profit: Math.round(profit),
+    margin: revenue > 0 ? Math.round((profit / revenue) * 1000) / 10 : 0,
+    avgCheck: active.length ? Math.round(revenue / active.length) : 0
+  };
+}
+
+async function buildPanelData(env, days = 7) {
+  const now = Date.now();
+  const todayStart = barnaulDayRange(now).start;
+  const weekStart = now - 7 * 24 * 60 * 60 * 1000;
+  const monthKey = barnaulDateKey(now).slice(0, 7);
+
+  const [ordersRaw, reservations, costs, settings, contentPlan, warranties, productOverrides, stock, hidden, custom, kitRecords] = await Promise.all([
+    listOrders(env),
+    collectReservations(env),
+    getCostMap(env),
+    getPanelSettings(env),
+    collectContentPlan(env),
+    collectWarranties(env),
+    getProductOverrides(env),
+    getStockOverrides(env),
+    getHiddenProducts(env),
+    getCustomProducts(env),
+    getKitRecords(env)
+  ]);
+
+  const orders = ordersRaw.filter(order => !isTestOrder(order));
+  const hiddenSet = new Set(hidden.map(String));
+  const kitCost = new Map();
+  kitRecords.forEach(kit => {
+    const cost = (Array.isArray(kit.components) ? kit.components : []).reduce((sum, component) => {
+      const id = String(component?.productId ?? component?.id ?? '');
+      const qty = Math.max(1, Math.round(Number(component?.qty) || 1));
+      return sum + (Number(costs[id]) || 0) * qty;
+    }, 0);
+    kitCost.set(String(kit.id), cost);
+  });
+
+  const itemUnitCost = item => {
+    const id = String(item?.id ?? '');
+    if (kitCost.has(id)) return kitCost.get(id);
+    return Number(costs[id]) || 0;
+  };
+
+  const ordersWithCost = orders.map(order => ({
+    ...order,
+    _cost: (Array.isArray(order.items) ? order.items : []).reduce((sum, item) => {
+      const qty = Math.max(1, Math.round(Number(item?.qty) || 1));
+      return sum + itemUnitCost(item) * qty;
+    }, 0)
+  }));
+
+  const todayOrders = ordersWithCost.filter(order => new Date(order.createdAt || 0).getTime() >= todayStart);
+  const weekOrders = ordersWithCost.filter(order => new Date(order.createdAt || 0).getTime() >= weekStart);
+  const monthOrders = ordersWithCost.filter(order => barnaulDateKey(new Date(order.createdAt || 0).getTime()).slice(0, 7) === monthKey);
+
+  const lookup = buildComponentLookup({ stock, custom, productOverrides, hidden });
+  const resolvedKits = resolveKits(kitRecords, lookup);
+
+  const productRows = [];
+  Object.entries(BASE_PRODUCT_TITLES).forEach(([id, fallbackTitle]) => {
+    if (hiddenSet.has(String(id))) return;
+    const override = productOverrides[id] && typeof productOverrides[id] === 'object' ? productOverrides[id] : {};
+    const price = Number(override.price) > 0 ? Number(override.price) : Number(BASE_PRICES[id]) || 0;
+    const cost = Number(costs[id]) || 0;
+    const stockQty = Number.isFinite(Number(stock[id])) ? Number(stock[id]) : 0;
+    productRows.push({
+      id: String(id), title: String(override.title || fallbackTitle), category: BASE_PRODUCT_CATEGORIES[id] || 'accessories',
+      price, cost, stock: stockQty, kit: false, visible: true,
+      marginRub: price - cost, marginPct: price > 0 ? Math.round(((price - cost) / price) * 1000) / 10 : 0,
+      maxDiscountPct: price > 0 ? Math.max(0, Math.round(((price - cost) / price) * 1000) / 10) : 0
+    });
+  });
+  custom.forEach(product => {
+    if (!product || product.kit) return;
+    const id = String(product.id);
+    if (hiddenSet.has(id)) return;
+    const override = productOverrides[id] && typeof productOverrides[id] === 'object' ? productOverrides[id] : {};
+    const price = Number(override.price) > 0 ? Number(override.price) : Number(product.price) || 0;
+    const cost = Number(costs[id]) || 0;
+    const stockQty = Number(product.stock) || 0;
+    productRows.push({
+      id, title: String(override.title || product.title || 'Товар'), category: String(product.category || 'accessories'),
+      price, cost, stock: stockQty, kit: false, visible: true,
+      marginRub: price - cost, marginPct: price > 0 ? Math.round(((price - cost) / price) * 1000) / 10 : 0,
+      maxDiscountPct: price > 0 ? Math.max(0, Math.round(((price - cost) / price) * 1000) / 10) : 0
+    });
+  });
+  resolvedKits.forEach(kit => {
+    if (kit.invalid) return;
+    const id = String(kit.id);
+    const price = Number(kit.price) || 0;
+    const cost = Number(kitCost.get(id)) || 0;
+    productRows.push({
+      id, title: kit.title, category: kit.category, price, cost, stock: Number(kit.stock) || 0, kit: true, visible: true,
+      marginRub: price - cost, marginPct: price > 0 ? Math.round(((price - cost) / price) * 1000) / 10 : 0,
+      maxDiscountPct: price > 0 ? Math.max(0, Math.round(((price - cost) / price) * 1000) / 10) : 0
+    });
+  });
+
+  const stockRows = productRows.filter(item => !item.kit && item.stock > 0);
+  const stockCost = stockRows.reduce((sum, item) => sum + item.cost * item.stock, 0);
+  const stockRetail = stockRows.reduce((sum, item) => sum + item.price * item.stock, 0);
+
+  const customers = await buildCustomersList(env, orders);
+  const newOrders = orders.filter(order => normalizeStatus(order.status) === 'created').length;
+  const pendingReservations = reservations.filter(item => item.status === 'pending').length;
+  const activeReservations = reservations.filter(item => item.status === 'active').length;
+  const lowStock = productRows.filter(item => !item.kit && item.stock <= 1).length;
+  const warrantiesSoon = warranties.filter(item => item.daysLeft <= WARRANTY_REMINDER_DAYS && item.daysLeft >= 0).length;
+  const contentUpcoming = contentPlan.filter(item => !item.sentAt && new Date(item.remindAt || 0).getTime() >= now - 60 * 60 * 1000).length;
+  const weekFinance = financeSummary(weekOrders);
+
+  return {
+    generatedAt: new Date().toISOString(),
+    settings,
+    costs,
+    overview: {
+      newOrders,
+      pendingReservations,
+      activeReservations,
+      lowStock,
+      customers: customers.length,
+      warrantiesSoon,
+      contentUpcoming,
+      revenueWeek: weekFinance.revenue,
+      profitWeek: weekFinance.profit
+    },
+    reservations,
+    warranties,
+    contentPlan,
+    customers,
+    products: productRows,
+    finance: {
+      today: financeSummary(todayOrders),
+      week: weekFinance,
+      month: financeSummary(monthOrders),
+      all: financeSummary(ordersWithCost),
+      stockCost: Math.round(stockCost),
+      stockRetail: Math.round(stockRetail),
+      stockPotentialProfit: Math.round(stockRetail - stockCost),
+      recentOrders: ordersWithCost
+        .sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0))
+        .slice(0, 15)
+        .map(order => ({
+          id: order.id,
+          createdAt: order.createdAt,
+          status: normalizeStatus(order.status),
+          total: Number(order.total) || 0,
+          cost: Math.round(Number(order._cost) || 0),
+          profit: Math.round((Number(order.total) || 0) - (Number(order._cost) || 0)),
+          items: (order.items || []).map(item => `${item.title} × ${item.qty}`).slice(0, 5)
+        }))
+    }
+  };
+}
+
+async function buildDiagnostics(env, origin) {
+  const checks = [];
+  const token = managerToken(env);
+
+  let kvOk = true;
+  const started = Date.now();
+  try {
+    await env.ORDERS_KV.get('webhookstate');
+  } catch (error) {
+    kvOk = false;
+  }
+  checks.push({
+    key: 'kv',
+    label: 'Cloudflare KV',
+    status: kvOk ? 'ok' : 'fail',
+    detail: kvOk ? `Чтение работает · ${Date.now() - started} мс` : 'KV недоступен'
+  });
+
+  const hasMain = Boolean(env.BOT_TOKEN_MAIN);
+  const hasKvBinding = Boolean(env.ORDERS_KV);
+  const managerCount = managerIds(env).length;
+  checks.push({
+    key: 'env',
+    label: 'Секреты и доступы',
+    status: hasMain && hasKvBinding && managerCount > 0 ? 'ok' : 'fail',
+    detail: `BOT_TOKEN_MAIN: ${hasMain ? 'есть' : 'нет'} · KV: ${hasKvBinding ? 'есть' : 'нет'} · менеджеров: ${managerCount}`
+  });
+
+  if (token) {
+    try {
+      const response = await fetch(`https://api.telegram.org/bot${token}/getMe`);
+      const data = await response.json().catch(() => null);
+      if (data?.ok) {
+        checks.push({
+          key: 'bot',
+          label: 'Telegram-бот',
+          status: 'ok',
+          detail: data.result?.username ? `@${data.result.username}` : 'Отвечает'
+        });
+      } else {
+        checks.push({
+          key: 'bot',
+          label: 'Telegram-бот',
+          status: 'fail',
+          detail: data?.description || `HTTP ${response.status}`
+        });
+      }
+    } catch (error) {
+      checks.push({ key: 'bot', label: 'Telegram-бот', status: 'fail', detail: 'Нет связи с Bot API' });
+    }
+
+    try {
+      const response = await fetch(`https://api.telegram.org/bot${token}/getWebhookInfo`);
+      const data = await response.json().catch(() => null);
+      const info = data?.result || {};
+      const expected = `${origin}/telegram`;
+      const url = String(info.url || '');
+      const updates = Array.isArray(info.allowed_updates) ? info.allowed_updates : [];
+      let status = 'ok';
+      let detail = 'Вебхук настроен';
+      if (!url) {
+        status = 'warn';
+        detail = 'Вебхук ещё не установлен — придёт первое сообщение и настроится';
+      } else if (url !== expected) {
+        status = 'warn';
+        detail = `Вебхук смотрит на ${url}`;
+      } else if (updates.length && !updates.includes('callback_query')) {
+        status = 'warn';
+        detail = 'Вебхук не принимает callback_query — кнопки могут не работать';
+      }
+      if (info.last_error_message) {
+        status = 'warn';
+        detail = `Последняя ошибка: ${String(info.last_error_message).slice(0, 80)}`;
+      }
+      checks.push({ key: 'webhook', label: 'Вебхук Telegram', status, detail });
+    } catch (error) {
+      checks.push({ key: 'webhook', label: 'Вебхук Telegram', status: 'warn', detail: 'Не удалось проверить' });
+    }
+  } else {
+    checks.push({ key: 'bot', label: 'Telegram-бот', status: 'fail', detail: 'Нет токена' });
+  }
+
+  try {
+    const [customList, kitList] = await Promise.all([
+      env.ORDERS_KV.list({ prefix: 'custom:' }),
+      env.ORDERS_KV.list({ prefix: 'kit:' })
+    ]);
+    checks.push({
+      key: 'catalog',
+      label: 'Каталог и комплекты',
+      status: 'ok',
+      detail: `товаров: ${customList.keys.length} · комплектов: ${kitList.keys.length}`
+    });
+  } catch (error) {
+    checks.push({ key: 'catalog', label: 'Каталог и комплекты', status: 'warn', detail: 'Не удалось посчитать' });
+  }
+
+  checks.push({
+    key: 'cache',
+    label: 'Кеш витрины',
+    status: 'ok',
+    detail: `Версия v${STOREFRONT_CACHE_VERSION} · TTL ${Math.round(STOREFRONT_CACHE_TTL_SECONDS / 60)} мин`
+  });
+
+  checks.push({
+    key: 'cron',
+    label: 'Расписание',
+    status: 'ok',
+    detail: 'Брони и рассылки каждые 15 мин · контент и корзины каждый час · отчёт и гарантия в 21:00'
+  });
+
+  const overall = checks.some(item => item.status === 'fail')
+    ? 'fail'
+    : (checks.some(item => item.status === 'warn') ? 'warn' : 'ok');
+
+  return { checkedAt: new Date().toISOString(), overall, checks };
+}
+
 // Постоянная база пользователей бота для рассылки о новых товарах.
 async function registerBotUser(env, userId, profile = {}) {
   const id = String(userId || '').trim();
@@ -2611,6 +3196,224 @@ async function broadcastNewProduct(env, product) {
   return sent;
 }
 
+// --- ГАРАНТИЯ, АПСЕЙЛ И АВТООТВЕТЫ ---
+
+async function scheduleWarranty(env, { id, userId, titles, until }) {
+  if (!id || !userId || !until) return null;
+  const record = {
+    id: String(id),
+    userId: String(userId),
+    titles: (Array.isArray(titles) ? titles : []).map(title => String(title || 'Товар')).slice(0, 20),
+    until,
+    remindedAt: null,
+    createdAt: new Date().toISOString()
+  };
+  await env.ORDERS_KV.put(warrantyKey(id), JSON.stringify(record), {
+    expirationTtl: WARRANTY_TTL_SECONDS
+  });
+  return record;
+}
+
+async function scheduleOrderWarranty(env, order) {
+  if (!order || isTestOrder(order)) return null;
+  if (normalizeStatus(order.status) !== 'received' || !order.user?.id || !order.warrantyUntil) return null;
+  return scheduleWarranty(env, {
+    id: order.id,
+    userId: order.user.id,
+    titles: (order.items || []).map(item => item.title || 'Товар'),
+    until: order.warrantyUntil
+  });
+}
+
+async function scheduleReservationWarranty(env, reservation) {
+  if (!reservation?.user?.id) return null;
+  const deliveredAt = reservation.completedAt || new Date().toISOString();
+  const until = new Date(new Date(deliveredAt).getTime() + WARRANTY_DAYS * 24 * 60 * 60 * 1000).toISOString();
+  return scheduleWarranty(env, {
+    id: `res:${reservation.id}`,
+    userId: reservation.user.id,
+    titles: [reservation.productTitle || 'Товар'],
+    until
+  });
+}
+
+// Раз в сутки: напоминаем покупателю, что гарантия заканчивается через 2 дня.
+async function sendWarrantyReminders(env) {
+  const list = await env.ORDERS_KV.list({ prefix: 'warranty:' });
+  if (!list.keys.length) return 0;
+
+  const now = Date.now();
+  const token = managerToken(env);
+  let sent = 0;
+
+  for (const key of list.keys) {
+    const record = await env.ORDERS_KV.get(key.name, 'json');
+    if (!record || record.remindedAt || !record.userId) continue;
+
+    const untilMs = new Date(record.until || 0).getTime();
+    if (!Number.isFinite(untilMs)) continue;
+    const daysLeft = (untilMs - now) / (24 * 60 * 60 * 1000);
+    if (daysLeft > WARRANTY_REMINDER_DAYS || daysLeft < -0.5) continue;
+
+    const titles = Array.isArray(record.titles) && record.titles.length
+      ? record.titles.join(', ')
+      : 'покупку';
+    const ok = await sendTelegram(
+      env,
+      token,
+      record.userId,
+      [
+        `⏳ Гарантия на ${titles} заканчивается ${formatBarnaulDate(untilMs)}.`,
+        `Если заметили проблему — напишите менеджеру @${MANAGER_USERNAME} до окончания срока.`,
+        '',
+        'PF Store · гарантия 14 дней'
+      ].join('\n'),
+      { inline_keyboard: [[{ text: 'Написать менеджеру', url: `https://t.me/${MANAGER_USERNAME}` }]] }
+    );
+
+    // Помечаем даже при ошибке отправки, чтобы не писать покупателю ежедневно.
+    record.remindedAt = new Date().toISOString();
+    await env.ORDERS_KV.put(key.name, JSON.stringify(record), {
+      expirationTtl: WARRANTY_TTL_SECONDS
+    });
+    if (ok) sent += 1;
+  }
+
+  return sent;
+}
+
+async function sendUpsellOffer(env, order) {
+  if (!order || isTestOrder(order) || !order.user?.id) return false;
+  const settings = await getPanelSettings(env);
+  if (!settings.upsellEnabled) return false;
+
+  const token = managerToken(env);
+  if (!token) return false;
+
+  const items = Array.isArray(order.items) ? order.items : [];
+  const inOrder = new Set(items.map(item => String(item.id)));
+  const custom = await getCustomProducts(env);
+  const candidates = custom
+    .filter(product => product && !product.kit && Number(product.stock) > 0
+      && Number(product.price) > 0 && !inOrder.has(String(product.id)))
+    .sort((a, b) => {
+      const aAccessory = a.category === 'accessories' ? 0 : 1;
+      const bAccessory = b.category === 'accessories' ? 0 : 1;
+      return aAccessory - bAccessory || Number(a.price) - Number(b.price);
+    });
+
+  const product = candidates[0];
+  if (!product) return false;
+
+  const text = [
+    `💡 К заказу ${order.id} часто берут вместе:`,
+    '',
+    `«${product.title}» — ${formatMoney(product.price)}${Number(product.oldPrice) > Number(product.price) ? ` (было ${formatMoney(product.oldPrice)})` : ''}`,
+    'Посмотрите в каталоге — можно добавить отдельным заказом.'
+  ].join('\n');
+
+  return sendTelegram(env, token, order.user.id, text, {
+    inline_keyboard: [[{
+      text: 'Посмотреть товар',
+      web_app: { url: `${STORE_URL}?product=${product.id}&src=upsell` }
+    }]]
+  });
+}
+
+const FAQ_RULES = [
+  {
+    test: /(доставк|отправ|сдэк|почт|boxberry|пункт выдачи)/i,
+    answer: [
+      '🚚 Доставка PF Store:',
+      '• Барнаул — бесплатно, самовывоз: Павловский тракт, 307к3',
+      '• По России — Авито Доставка (СДЭК, Почта России, Boxberry)',
+      'Точную стоимость и сроки подтвердит менеджер.'
+    ].join('\n')
+  },
+  {
+    test: /(гарант|брак|возврат|замен|сломал)/i,
+    answer: [
+      '🛡 Гарантия PF Store — 14 дней с момента получения.',
+      'При заводском браке заменим товар. Напишите менеджеру, опишите проблему и приложите фото/видео.'
+    ].join('\n')
+  },
+  {
+    test: /(самовывоз|адрес|где забрать|где находитесь|барнаул)/i,
+    answer: [
+      `📍 Самовывоз: ${PICKUP_ADDRESS}.`,
+      'Заберите в рабочее время или договоритесь с менеджером об отправке.'
+    ].join('\n')
+  },
+  {
+    test: /(оплат|предоплат|перевод|карт|сбп|наличн)/i,
+    answer: [
+      '💳 Оплата без комиссий и платёжных шлюзов: перевод менеджеру (СБП/карта) или наличными при самовывозе.',
+      'Для брони — предоплата 100 ₽, после получения оплаты менеджер закрепляет товар на 24 часа.'
+    ].join('\n')
+  },
+  {
+    test: /(наличи|есть ли|поступ|когда будет|остал)/i,
+    answer: [
+      '📦 Наличие и цена всегда актуальны в каталоге мини-приложения.',
+      'Если товара нет — откройте карточку и нажмите «Сообщить о поступлении», бот напишет, когда товар вернётся.'
+    ].join('\n')
+  }
+];
+
+async function getFaqAnswer(env, message, sender) {
+  if (!message || isManager(sender, env)) return '';
+  const settings = await getPanelSettings(env);
+  if (!settings.faqEnabled) return '';
+
+  const raw = String(message.text || '').trim();
+  if (!raw || raw.startsWith('/')) return '';
+
+  const isPrivate = (message.chat?.type || 'private') === 'private';
+  const mention = new RegExp(`@${BOT_USERNAME}`, 'i').test(raw);
+  const repliedToBot = Boolean(message.reply_to_message?.from?.is_bot);
+  if (!isPrivate && !mention && !repliedToBot) return '';
+
+  const rule = FAQ_RULES.find(item => item.test.test(raw));
+  if (!rule) return '';
+
+  return `${rule.answer}\n\nПо вопросам: @${MANAGER_USERNAME}`;
+}
+
+async function sendContentReminders(env) {
+  const list = await env.ORDERS_KV.list({ prefix: 'content:' });
+  if (!list.keys.length) return 0;
+
+  const now = Date.now();
+  const chatId = env.MANAGER_CHAT_ID || managerIds(env)[0];
+  const token = managerToken(env);
+  if (!chatId || !token) return 0;
+
+  let sent = 0;
+  for (const key of list.keys) {
+    const record = await env.ORDERS_KV.get(key.name, 'json');
+    if (!record || record.sentAt) continue;
+    const remindMs = new Date(record.remindAt || 0).getTime();
+    if (!Number.isFinite(remindMs) || remindMs > now) continue;
+
+    const lines = [
+      `⏰ Контент по плану: ${record.title || 'публикация'}`,
+      record.productTitle ? `Товар: ${record.productTitle}` : '',
+      '',
+      String(record.text || '').slice(0, MAX_CONTENT_TEXT)
+    ].filter(Boolean);
+    const ok = await sendTelegram(env, token, chatId, lines.join('\n'), {
+      inline_keyboard: [[{ text: 'Открыть ПФ Панель', web_app: { url: `${STORE_URL}?manager=1` } }]]
+    });
+    record.sentAt = new Date().toISOString();
+    await env.ORDERS_KV.put(key.name, JSON.stringify(record), {
+      expirationTtl: CONTENT_PLAN_TTL_SECONDS
+    });
+    if (ok) sent += 1;
+  }
+
+  return sent;
+}
+
 // --- ОТЧЁТ ЗА ДЕНЬ ---
 
 function barnaulDayRange(now = Date.now()) {
@@ -2652,11 +3455,22 @@ function normalizeAnalyticsVisitor(value) {
   return '';
 }
 
+function normalizeSourceKey(value) {
+  const raw = String(value || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40);
+  return raw || 'direct';
+}
+
 function normalizeAnalyticsDay(value, dateKey) {
   const day = value && typeof value === 'object' ? value : {};
   const events = day.events && typeof day.events === 'object' ? day.events : {};
   const products = day.products && typeof day.products === 'object' ? day.products : {};
   const users = day.users && typeof day.users === 'object' ? day.users : {};
+  const rawSources = day.sources && typeof day.sources === 'object' ? day.sources : {};
 
   const cleanUsers = {};
   FUNNEL_STAGES.forEach(stage => {
@@ -2664,11 +3478,22 @@ function normalizeAnalyticsDay(value, dateKey) {
     cleanUsers[stage] = list.slice(0, ANALYTICS_MAX_VISITORS_PER_STAGE);
   });
 
+  const cleanSources = {};
+  Object.entries(rawSources).slice(0, 40).forEach(([source, entry]) => {
+    const key = normalizeSourceKey(source);
+    const current = cleanSources[key] || { visits: 0, orders: 0, revenue: 0 };
+    current.visits += Math.max(0, Number(entry?.visits) || 0);
+    current.orders += Math.max(0, Number(entry?.orders) || 0);
+    current.revenue += Math.max(0, Number(entry?.revenue) || 0);
+    cleanSources[key] = current;
+  });
+
   return {
     date: dateKey,
     events,
     products,
     users: cleanUsers,
+    sources: cleanSources,
     updatedAt: day.updatedAt || null
   };
 }
@@ -2706,6 +3531,13 @@ function bumpAnalyticsProduct(day, productId, stage) {
   day.products[productId] = entry;
 }
 
+function bumpAnalyticsSource(day, source, field, amount = 1) {
+  const key = normalizeSourceKey(source);
+  const entry = day.sources[key] || { visits: 0, orders: 0, revenue: 0 };
+  entry[field] = Math.max(0, (Number(entry[field]) || 0) + (Number(amount) || 0));
+  day.sources[key] = entry;
+}
+
 async function saveAnalyticsDay(env, day) {
   day.updatedAt = new Date().toISOString();
   trimAnalyticsProducts(day);
@@ -2717,13 +3549,14 @@ async function saveAnalyticsDay(env, day) {
 }
 
 // Принять пачку событий из мини-приложения. Возвращает число учтённых.
-async function recordAnalytics(env, events, visitorId) {
+async function recordAnalytics(env, events, visitorId, source = 'direct') {
   if (!Array.isArray(events) || !events.length) return { ok: true, accepted: 0 };
 
   const dateKey = barnaulDateKey();
   const stored = await env.ORDERS_KV.get(analyticsDayKey(dateKey), 'json');
   const day = normalizeAnalyticsDay(stored, dateKey);
   const visitor = normalizeAnalyticsVisitor(visitorId);
+  const trafficSource = normalizeSourceKey(source);
   let accepted = 0;
 
   events.slice(0, ANALYTICS_MAX_EVENTS_PER_BATCH).forEach(raw => {
@@ -2734,6 +3567,7 @@ async function recordAnalytics(env, events, visitorId) {
     bumpAnalyticsEvent(day, name);
     addAnalyticsVisitor(day, ANALYTICS_STAGE_BY_EVENT[name], visitor);
 
+    if (name === 'page_open') bumpAnalyticsSource(day, trafficSource, 'visits');
     if (name === 'product_view') bumpAnalyticsProduct(day, productId, 'view');
     if (name === 'add_to_cart') bumpAnalyticsProduct(day, productId, 'cart');
 
@@ -2753,6 +3587,8 @@ async function recordOrderAnalytics(env, order) {
 
   bumpAnalyticsEvent(day, 'order_created');
   addAnalyticsVisitor(day, 'order', order.user?.id ? `tg:${order.user.id}` : '');
+  bumpAnalyticsSource(day, order.source || 'direct', 'orders', 1);
+  bumpAnalyticsSource(day, order.source || 'direct', 'revenue', Number(order.total) || 0);
 
   (order.items || []).forEach(item => {
     bumpAnalyticsProduct(day, String(item.id || ''), 'order');
@@ -2794,6 +3630,7 @@ async function loadAnalyticsRange(env, days = 7, now = Date.now()) {
 
   const events = {};
   const products = {};
+  const sources = {};
 
   const daily = stored.map(day => {
     FUNNEL_STAGES.forEach(stage => {
@@ -2812,6 +3649,14 @@ async function loadAnalyticsRange(env, days = 7, now = Date.now()) {
       products[id] = current;
     });
 
+    Object.entries(day.sources || {}).forEach(([source, entry]) => {
+      const current = sources[source] || { source, visits: 0, orders: 0, revenue: 0 };
+      current.visits += Number(entry?.visits) || 0;
+      current.orders += Number(entry?.orders) || 0;
+      current.revenue += Number(entry?.revenue) || 0;
+      sources[source] = current;
+    });
+
     const dayFunnel = {};
     FUNNEL_STAGES.forEach(stage => {
       dayFunnel[stage] = (day.users[stage] || []).length;
@@ -2821,7 +3666,8 @@ async function loadAnalyticsRange(env, days = 7, now = Date.now()) {
       date: day.date,
       funnel: dayFunnel,
       conversion: analyticsConversion(dayFunnel),
-      events: day.events || {}
+      events: day.events || {},
+      sources: day.sources || {}
     };
   });
 
@@ -2831,6 +3677,14 @@ async function loadAnalyticsRange(env, days = 7, now = Date.now()) {
   const topProducts = Object.values(products)
     .sort((a, b) => (b.view + b.cart * 3 + b.order * 5) - (a.view + a.cart * 3 + a.order * 5))
     .slice(0, 12);
+
+  const topSources = Object.values(sources)
+    .map(item => ({
+      ...item,
+      conversion: item.visits ? Math.max(0, Math.min(100, Math.round((item.orders / item.visits) * 100))) : 0
+    }))
+    .sort((a, b) => (b.orders - a.orders) || (b.visits - a.visits))
+    .slice(0, 20);
 
   return {
     period: {
@@ -2842,6 +3696,7 @@ async function loadAnalyticsRange(env, days = 7, now = Date.now()) {
     conversion: analyticsConversion(funnel),
     events,
     products: topProducts,
+    sources: topSources,
     daily
   };
 }
@@ -3380,35 +4235,19 @@ async function handleReviewNumberReply(env, message, sender, index) {
   return true;
 }
 
-async function handleReservationAction(env, query, reservationId, action) {
-  const from = query.from || {};
-
-  if (!isManager(from, env)) {
-    await answerCallbackAny(env, query.id, 'Нет прав менеджера', true);
-    return;
-  }
-
+async function applyReservationAction(env, reservationId, action, actor, options = {}) {
   const key = reservationKey(reservationId);
   const reservation = await env.ORDERS_KV.get(key, 'json');
-  if (!reservation) {
-    await answerCallbackAny(env, query.id, 'Бронь не найдена', true);
-    return;
-  }
+  if (!reservation) return { ok: false, error: 'not_found' };
 
-  const managerChatId = reservation.managerChatId || query.message?.chat?.id;
-  const managerMessageId = reservation.managerMessageId || query.message?.message_id;
+  const managerChatId = reservation.managerChatId || options.chatId;
+  const managerMessageId = reservation.managerMessageId || options.messageId;
 
   if (action === 'confirm') {
-    if (reservation.status !== 'pending') {
-      await answerCallbackAny(env, query.id, 'Эта бронь уже обработана', true);
-      return;
-    }
+    if (reservation.status !== 'pending') return { ok: false, error: 'already_processed' };
 
     const stockRaw = await env.ORDERS_KV.get(stockKey(reservation.productId));
-    if (Number(stockRaw) <= 0) {
-      await answerCallbackAny(env, query.id, 'Товар уже распродан', true);
-      return;
-    }
+    if (!(Number(stockRaw) > 0)) return { ok: false, error: 'out_of_stock' };
 
     await adjustStock(env, reservation.productId, -1);
     reservation.status = 'active';
@@ -3418,32 +4257,33 @@ async function handleReservationAction(env, query, reservationId, action) {
     await env.ORDERS_KV.put(key, JSON.stringify(reservation), {
       expirationTtl: RESERVATION_TTL_SECONDS
     });
-    await answerCallbackAny(env, query.id, 'Оплата принята, бронь активна');
 
-    await editTelegramMessageAny(
-      env,
-      managerChatId,
-      managerMessageId,
-      [
-        '✅ Бронь активна',
-        reservation.productTitle,
-        `Покупатель: ${reservation.user?.name || 'клиент'}`,
-        `До: ${formatBarnaulTime(reservation.expiresAt)}`,
-        `Депозит: ${formatMoney(reservation.deposit)}`
-      ].join('\n'),
-      {
-        inline_keyboard: [
-          [{ text: '✅ Выдано', callback_data: `res:${reservation.id}:complete` }],
-          [{ text: '✖ Отменить', callback_data: `res:${reservation.id}:cancel` }]
-        ]
-      }
-    );
+    if (managerChatId && managerMessageId) {
+      await editTelegramMessageAny(
+        env,
+        managerChatId,
+        managerMessageId,
+        [
+          '✅ Бронь активна',
+          reservation.productTitle,
+          `Покупатель: ${reservation.user?.name || 'клиент'}`,
+          `До: ${formatBarnaulDateTime(reservation.expiresAt)}`,
+          `Депозит: ${formatMoney(reservation.deposit)}`
+        ].join('\n'),
+        {
+          inline_keyboard: [
+            [{ text: '✅ Выдано', callback_data: `res:${reservation.id}:complete` }],
+            [{ text: '✖ Отменить', callback_data: `res:${reservation.id}:cancel` }]
+          ]
+        }
+      );
+    }
 
     await sendTelegramAny(
       env,
       reservation.user?.id,
       [
-        `✅ Предоплата получена. «${reservation.productTitle}» забронирован до ${formatBarnaulTime(reservation.expiresAt)}.`,
+        `✅ Предоплата получена. «${reservation.productTitle}» забронирован до ${formatBarnaulDateTime(reservation.expiresAt)}.`,
         `Забрать: ${PICKUP_ADDRESS}.`,
         'Если не успеваете — напишите менеджеру, предоплату вернём.'
       ].join('\n'),
@@ -3452,19 +4292,16 @@ async function handleReservationAction(env, query, reservationId, action) {
 
     await logManagerAction(
       env,
-      from,
+      actor,
       'reservation',
       `Бронь «${reservation.productTitle}»: оплата получена (${formatMoney(reservation.deposit)})`
     );
 
-    return;
+    return { ok: true, reservation, message: 'Оплата принята, бронь активна' };
   }
 
   if (action === 'cancel') {
-    if (!['pending', 'active'].includes(reservation.status)) {
-      await answerCallbackAny(env, query.id, 'Эта бронь уже обработана', true);
-      return;
-    }
+    if (!['pending', 'active'].includes(reservation.status)) return { ok: false, error: 'already_processed' };
 
     if (reservation.status === 'active') {
       await adjustStock(env, reservation.productId, 1);
@@ -3476,29 +4313,27 @@ async function handleReservationAction(env, query, reservationId, action) {
       expirationTtl: RESERVATION_TTL_SECONDS
     });
 
-    await answerCallbackAny(env, query.id, 'Бронь отменена');
-    await editTelegramMessageAny(
-      env,
-      managerChatId,
-      managerMessageId,
-      `❌ Бронь отменена\n${reservation.productTitle}\nПокупатель: ${reservation.user?.name || 'клиент'}`,
-      { inline_keyboard: [] }
-    );
+    if (managerChatId && managerMessageId) {
+      await editTelegramMessageAny(
+        env,
+        managerChatId,
+        managerMessageId,
+        `❌ Бронь отменена\n${reservation.productTitle}\nПокупатель: ${reservation.user?.name || 'клиент'}`,
+        { inline_keyboard: [] }
+      );
+    }
     await sendTelegramAny(
       env,
       reservation.user?.id,
       `❌ Бронь на «${reservation.productTitle}» отменена. Предоплату вернёт менеджер.`
     );
 
-    await logManagerAction(env, from, 'reservation', `Бронь «${reservation.productTitle}»: отменена`);
-    return;
+    await logManagerAction(env, actor, 'reservation', `Бронь «${reservation.productTitle}»: отменена`);
+    return { ok: true, reservation, message: 'Бронь отменена' };
   }
 
   if (action === 'complete') {
-    if (reservation.status !== 'active') {
-      await answerCallbackAny(env, query.id, 'Бронь не активна', true);
-      return;
-    }
+    if (reservation.status !== 'active') return { ok: false, error: 'not_active' };
 
     reservation.status = 'completed';
     reservation.completedAt = new Date().toISOString();
@@ -3506,23 +4341,64 @@ async function handleReservationAction(env, query, reservationId, action) {
       expirationTtl: RESERVATION_TTL_SECONDS
     });
 
-    await answerCallbackAny(env, query.id, 'Товар выдан');
-    await editTelegramMessageAny(
-      env,
-      managerChatId,
-      managerMessageId,
-      `✅ Товар выдан\n${reservation.productTitle}\nПокупатель: ${reservation.user?.name || 'клиент'}`,
-      { inline_keyboard: [] }
-    );
+    const warranty = await scheduleReservationWarranty(env, reservation);
+
+    if (managerChatId && managerMessageId) {
+      await editTelegramMessageAny(
+        env,
+        managerChatId,
+        managerMessageId,
+        `✅ Товар выдан\n${reservation.productTitle}\nПокупатель: ${reservation.user?.name || 'клиент'}`,
+        { inline_keyboard: [] }
+      );
+    }
     await sendTelegramAny(
       env,
       reservation.user?.id,
-      `✅ ${reservation.productTitle} выдан. Спасибо за покупку! Гарантия 14 дней.`
+      [
+        `✅ ${reservation.productTitle} выдан. Спасибо за покупку!`,
+        warranty?.until ? `Гарантия ${WARRANTY_DAYS} дней — до ${formatBarnaulDate(warranty.until)}.` : ''
+      ].filter(Boolean).join('\n')
     );
 
-    await logManagerAction(env, from, 'reservation', `Бронь «${reservation.productTitle}»: выдана`);
+    await logManagerAction(env, actor, 'reservation', `Бронь «${reservation.productTitle}»: выдана`);
+    return { ok: true, reservation, message: 'Товар выдан' };
   }
+
+  return { ok: false, error: 'bad_action' };
 }
+
+const RESERVATION_ERROR_LABELS = {
+  not_found: 'Бронь не найдена',
+  already_processed: 'Эта бронь уже обработана',
+  out_of_stock: 'Товар уже распродан',
+  not_active: 'Бронь не активна',
+  bad_action: 'Неизвестное действие'
+};
+
+async function handleReservationAction(env, query, reservationId, action) {
+  const from = query.from || {};
+
+  if (!isManager(from, env)) {
+    await answerCallbackAny(env, query.id, 'Нет прав менеджера', true);
+    return;
+  }
+
+  const result = await applyReservationAction(env, reservationId, action, from, {
+    chatId: query.message?.chat?.id,
+    messageId: query.message?.message_id
+  });
+
+  if (!result.ok) {
+    await answerCallbackAny(env, query.id, RESERVATION_ERROR_LABELS[result.error] || 'Не удалось', true);
+    return;
+  }
+
+  await answerCallbackAny(env, query.id, result.message || 'Готово');
+}
+
+
+
 
 async function handleBroadcastSegment(env, query, segment) {
   const from = query.from || {};
@@ -3666,6 +4542,7 @@ async function handleCallbackQuery(env, query) {
 
   applyOrderStatus(order, status, from.username || from.first_name || 'manager');
   await putOrder(env, order);
+  await scheduleOrderWarranty(env, order);
   await answerCallback(env, token, query.id, `Статус: ${ORDER_STATUS_LABELS[status]}`);
   await notifyBuyer(env, order, status);
 
@@ -3781,6 +4658,15 @@ async function handleTelegramUpdate(env, update) {
   const ordersKeyboard = {
     inline_keyboard: [[{ text: '📦 Мои заказы', web_app: { url: `${STORE_URL}?view=orders` } }]]
   };
+
+  // Автоответы на частые вопросы покупателей и комментарии в группе (при упоминании бота).
+  if (text && !command && !sender.is_bot) {
+    const faqAnswer = await getFaqAnswer(env, message, sender).catch(() => '');
+    if (faqAnswer) {
+      await sendTelegram(env, managerToken(env), message.chat.id, faqAnswer, openStoreKeyboard);
+      return;
+    }
+  }
 
   let reply;
   let keyboard = openStoreKeyboard;
@@ -3906,12 +4792,28 @@ export default {
       const initData = String(body.initData || '');
       const user = initData ? await verifyAnyBot(initData, env) : null;
       const visitorId = user?.id ? `tg:${user.id}` : `anon:${String(body.visitorId || '')}`;
+      const source = normalizeSourceKey(body.source || 'direct');
 
       try {
-        return json(await recordAnalytics(env, body.events, visitorId));
+        return json(await recordAnalytics(env, body.events, visitorId, source));
       } catch (error) {
         return json({ ok: false }, 200);
       }
+    }
+
+    // Короткие ссылки для канала/Авито/сторис: считаем источник через ?src=
+    // уже на витрине, а здесь просто перенаправляем без лишних записей KV.
+    if (url.pathname === '/go' && request.method === 'GET') {
+      const source = normalizeSourceKey(url.searchParams.get('src') || 'direct');
+      const to = String(url.searchParams.get('to') || 'store').trim();
+      let target = `${STORE_URL}?src=${encodeURIComponent(source)}`;
+      const productMatch = /^product:(\d{1,12})$/i.exec(to);
+      if (productMatch) {
+        target = `${STORE_URL}?product=${productMatch[1]}&src=${encodeURIComponent(source)}`;
+      } else if (/^view:(orders|cart)$/i.test(to)) {
+        target = `${STORE_URL}?view=${to.split(':')[1].toLowerCase()}&src=${encodeURIComponent(source)}`;
+      }
+      return Response.redirect(target, 302);
     }
 
 
@@ -4046,6 +4948,27 @@ export default {
       if (!isManager(user, env)) return json({ error: 'manager_only' }, 403);
 
       return json({ actions: await listManagerActions(env, 50) });
+    }
+
+    // Единая ПФ Панель: заказы/деньги, клиенты, брони, контент, гарантия.
+    if (url.pathname === '/panel' && request.method === 'GET') {
+      const initData = url.searchParams.get('initData') || '';
+      const user = await verifyAnyBot(initData, env);
+      if (!user) return json({ error: 'invalid_init_data' }, 401);
+      if (!isManager(user, env)) return json({ error: 'manager_only' }, 403);
+
+      const days = Math.min(MAX_ANALYTICS_DAYS, Math.max(1, Math.round(Number(url.searchParams.get('days')) || 7)));
+      return json(await buildPanelData(env, days));
+    }
+
+    // Самодиагностика: KV, бот, вебхук, каталог, кеш и расписание.
+    if (url.pathname === '/diagnostics' && request.method === 'GET') {
+      const initData = url.searchParams.get('initData') || '';
+      const user = await verifyAnyBot(initData, env);
+      if (!user) return json({ error: 'invalid_init_data' }, 401);
+      if (!isManager(user, env)) return json({ error: 'manager_only' }, 403);
+
+      return json(await buildDiagnostics(env, url.origin));
     }
 
     // Фото товара из KV: /media/<uuid>. Отдаём с длинным кешем.
@@ -4243,7 +5166,7 @@ export default {
         `Предоплата: ${formatMoney(deposit)}`,
         `Покупатель: ${reservation.user.name}${reservation.user.username ? ` (@${reservation.user.username})` : ''}`,
         '',
-        'Подтвердите получение предоплаты — товар снимется с продажи на 2 часа.'
+        'Подтвердите получение предоплаты — товар снимется с продажи на 24 часа.'
       ].join('\n');
 
       const keyboard = {
@@ -4310,6 +5233,139 @@ export default {
         favoritesUpdatedAt: favorites?.at || null,
         messages: Array.isArray(messages?.items) ? messages.items : []
       });
+    }
+
+    // Закупочная цена товара (только для менеджера). Хранится отдельно от
+    // публичного каталога, чтобы не утекала покупателям.
+    if (body.type === 'cost') {
+      if (!manager) return json({ error: 'manager_only' }, 403);
+
+      const productId = String(body.productId || '').trim();
+      if (!/^\d{1,12}$/.test(productId)) return json({ error: 'invalid_product' }, 400);
+      if (await env.ORDERS_KV.get(kitKey(productId), 'json')) {
+        return json({ error: 'kit_cost_derived' }, 400);
+      }
+
+      const cost = parseCost(body.cost);
+      if (cost === null) return json({ error: 'invalid_cost' }, 400);
+
+      await env.ORDERS_KV.put(costKey(productId), String(cost));
+      await logManagerAction(
+        env,
+        user,
+        'product',
+        `Закупка «${String(body.title || `Товар ${productId}`)}»: ${formatMoney(cost)}`
+      );
+      return json({ ok: true, productId, cost });
+    }
+
+    // Настройки ПФ Панели: апсейл-бот и автоответы.
+    if (body.type === 'settings') {
+      if (!manager) return json({ error: 'manager_only' }, 403);
+
+      const current = await getPanelSettings(env);
+      const next = { ...current };
+      if (typeof body.upsellEnabled === 'boolean') next.upsellEnabled = body.upsellEnabled;
+      if (typeof body.faqEnabled === 'boolean') next.faqEnabled = body.faqEnabled;
+      await env.ORDERS_KV.put(settingsKey(), JSON.stringify(next));
+      await logManagerAction(
+        env,
+        user,
+        'settings',
+        `Настройки: апсейл ${next.upsellEnabled ? 'вкл' : 'выкл'}, автоответы ${next.faqEnabled ? 'вкл' : 'выкл'}`
+      );
+      return json({ ok: true, settings: next });
+    }
+
+    // Подтверждение/отмена/выдача брони из ПФ Панели (то же, что кнопки в боте).
+    if (body.type === 'reservation') {
+      if (!manager) return json({ error: 'manager_only' }, 403);
+
+      const reservationId = String(body.reservationId || '').trim();
+      const action = String(body.action || '').trim();
+      if (!/^[0-9a-f-]{36}$/i.test(reservationId)) return json({ error: 'invalid_reservation' }, 400);
+
+      const result = await applyReservationAction(env, reservationId, action, user, {});
+      if (!result.ok) {
+        return json({ error: result.error }, result.error === 'not_found' ? 404 : 400);
+      }
+      return json({ ok: true, reservation: result.reservation });
+    }
+
+    // CRM lite: заметка и теги клиента.
+    if (body.type === 'crm-update') {
+      if (!manager) return json({ error: 'manager_only' }, 403);
+
+      const userId = String(body.userId || '').trim();
+      if (!/^\d{1,20}$/.test(userId)) return json({ error: 'invalid_user' }, 400);
+
+      const existing = (await env.ORDERS_KV.get(crmKey(userId), 'json')) || {};
+      const note = String(body.note !== undefined ? body.note : (existing.note || '')).trim().slice(0, MAX_CRM_NOTE);
+      const tags = normalizeCrmTags(body.tags !== undefined ? body.tags : existing.tags);
+      const now = new Date().toISOString();
+      const record = {
+        userId,
+        note,
+        tags,
+        createdAt: existing.createdAt || now,
+        updatedAt: now,
+        updatedBy: user.username || user.first_name || 'manager'
+      };
+      await env.ORDERS_KV.put(crmKey(userId), JSON.stringify(record));
+      await logManagerAction(
+        env,
+        user,
+        'crm',
+        `CRM клиента ${userId}: ${tags.length ? `теги ${tags.join(', ')}` : 'заметка'}`
+      );
+      return json({ ok: true, customer: record });
+    }
+
+    // Контент-календарь: запланированная публикация/напоминание менеджеру.
+    if (body.type === 'content-add') {
+      if (!manager) return json({ error: 'manager_only' }, 403);
+
+      const remindMs = new Date(body.remindAt || 0).getTime();
+      if (!Number.isFinite(remindMs)) return json({ error: 'invalid_date' }, 400);
+
+      const title = String(body.title || '').replace(/\s+/g, ' ').trim().slice(0, 160) || 'Публикация';
+      const textValue = String(body.text || '').trim().slice(0, MAX_CONTENT_TEXT);
+      const kind = ['post', 'story', 'reel', 'avito', 'reminder'].includes(body.kind) ? body.kind : 'post';
+      const productId = /^\d{1,12}$/.test(String(body.productId || '')) ? String(body.productId) : '';
+      const id = crypto.randomUUID();
+      const record = {
+        id,
+        title,
+        text: textValue,
+        kind,
+        productId,
+        productTitle: String(body.productTitle || '').slice(0, 160),
+        remindAt: new Date(remindMs).toISOString(),
+        createdAt: new Date().toISOString(),
+        createdBy: user.username || user.first_name || 'manager',
+        sentAt: null
+      };
+      await env.ORDERS_KV.put(contentKey(id), JSON.stringify(record), {
+        expirationTtl: CONTENT_PLAN_TTL_SECONDS
+      });
+      await logManagerAction(
+        env,
+        user,
+        'content',
+        `Контент-план: «${title}» на ${formatBarnaulDateTime(record.remindAt)}`
+      );
+      return json({ ok: true, item: record });
+    }
+
+    if (body.type === 'content-delete') {
+      if (!manager) return json({ error: 'manager_only' }, 403);
+      const id = String(body.id || '').trim();
+      if (!/^[0-9a-f-]{36}$/i.test(id)) return json({ error: 'invalid_content' }, 400);
+      const existing = await env.ORDERS_KV.get(contentKey(id), 'json');
+      if (!existing) return json({ error: 'not_found' }, 404);
+      await env.ORDERS_KV.delete(contentKey(id));
+      await logManagerAction(env, user, 'content', `Убрал из контент-плана «${existing.title || 'публикация'}»`);
+      return json({ ok: true });
     }
 
     // Изменение наличия менеджером
@@ -4541,6 +5597,9 @@ export default {
       const colors = parseProductColors(body.colors);
       const multiColor = Boolean(body.multiColor);
       const rawImages = Array.isArray(body.images) ? body.images.slice(0, MAX_PRODUCT_IMAGES) : [];
+      const hasCost = body.cost !== undefined;
+      const costValue = hasCost ? parseCost(body.cost) : null;
+      if (hasCost && costValue === null) return json({ error: 'invalid_cost' }, 400);
 
       if (title.length < 2) return json({ error: 'invalid_title' }, 400);
       if (!Number.isFinite(price) || price <= 0 || price > 1000000) {
@@ -4668,6 +5727,7 @@ export default {
 
       await env.ORDERS_KV.put(customKey(id), JSON.stringify(product));
       await env.ORDERS_KV.put(stockKey(id), String(stock));
+      if (hasCost) await setProductCost(env, id, costValue);
 
       // Рассылка покупателям о новом товаре. В продакшене не задерживает
       // ответ менеджеру, в тестах без ctx выполняется сразу.
@@ -4681,7 +5741,7 @@ export default {
       await logManagerAction(env, user, 'product', `Добавил товар «${title}» — ${formatMoney(price)}`);
       await purgeStorefrontCache(url.origin);
 
-      return json({ product });
+      return json({ product: { ...product, ...(hasCost ? { cost: costValue } : {}) } });
     }
 
     // Удаление товара с витрины. Созданный в мини-приложении удаляем
@@ -4704,6 +5764,7 @@ export default {
         await env.ORDERS_KV.put(`hidden:${productId}`, '1');
         await env.ORDERS_KV.delete(stockKey(productId));
         await env.ORDERS_KV.delete(productKey(productId));
+        await env.ORDERS_KV.delete(costKey(productId));
         await Promise.all(watches.keys.map(key => env.ORDERS_KV.delete(key.name)));
         await deleteProductReviews(env, productId);
         await logManagerAction(
@@ -4731,6 +5792,7 @@ export default {
       await env.ORDERS_KV.delete(customKey(productId));
       await env.ORDERS_KV.delete(stockKey(productId));
       await env.ORDERS_KV.delete(productKey(productId));
+      await env.ORDERS_KV.delete(costKey(productId));
       await Promise.all(watches.keys.map(key => env.ORDERS_KV.delete(key.name)));
       await deleteProductReviews(env, productId);
 
@@ -4751,6 +5813,9 @@ export default {
       const stock = Math.max(0, Math.min(999, Math.round(Number(body.stock) || 0)));
       const desc = String(body.desc || '').trim().slice(0, 4000);
       const previousStock = Number(body.previousStock);
+      const hasCost = body.cost !== undefined;
+      const costValue = hasCost ? parseCost(body.cost) : null;
+      if (hasCost && costValue === null) return json({ error: 'invalid_cost' }, 400);
 
       if (!productId) return json({ error: 'invalid_product' }, 400);
 
@@ -4844,6 +5909,7 @@ export default {
 
         await env.ORDERS_KV.put(customKey(productId), JSON.stringify(updated));
         await env.ORDERS_KV.put(stockKey(productId), String(stock));
+        if (hasCost) await setProductCost(env, productId, costValue);
 
         await Promise.all([
           nextImages ? deleteReplacedMedia(env, custom.images, nextImages) : null,
@@ -4869,6 +5935,7 @@ export default {
         if (videoChanged) changes.push('видео');
         if (gift) changes.push('подарок');
         if (colorsUpdate) changes.push('цвета');
+        if (hasCost) changes.push(`закупка ${formatMoney(costValue)}`);
 
         await logManagerAction(
           env,
@@ -4878,7 +5945,7 @@ export default {
         );
 
         return json({
-          product: { ...updated, stock, images: updated.images || custom.images || [] },
+          product: { ...updated, stock, images: updated.images || custom.images || [], ...(hasCost ? { cost: costValue } : {}) },
           notified,
           priceDropNotified
         });
@@ -4907,6 +5974,7 @@ export default {
 
       await env.ORDERS_KV.put(productKey(productId), JSON.stringify(product));
       await env.ORDERS_KV.put(stockKey(productId), String(stock));
+      if (hasCost) await setProductCost(env, productId, costValue);
 
       await Promise.all([
         nextImages ? deleteReplacedMedia(env, previousOverride?.images, nextImages) : null,
@@ -4935,6 +6003,7 @@ export default {
       if (videoChanged) changes.push('видео');
       if (gift) changes.push('подарок');
       if (colorsUpdate) changes.push('цвета');
+      if (hasCost) changes.push(`закупка ${formatMoney(costValue)}`);
 
       await logManagerAction(
         env,
@@ -4945,7 +6014,7 @@ export default {
 
       await purgeStorefrontCache(url.origin);
 
-      return json({ product: { ...product, stock }, notified, priceDropNotified });
+      return json({ product: { ...product, stock, ...(hasCost ? { cost: costValue } : {}) }, notified, priceDropNotified });
     }
 
     // Смена статуса менеджером
@@ -4962,6 +6031,7 @@ export default {
 
       applyOrderStatus(order, status, user.username || user.first_name || 'manager');
       await putOrder(env, order);
+      await scheduleOrderWarranty(env, order);
       await notifyBuyer(env, order, status);
 
       await logManagerAction(
@@ -5000,6 +6070,7 @@ export default {
       order.user.id = user.id;
       order.user.username = user.username || '';
       order.user.first_name = user.first_name || '';
+      order.source = normalizeSourceKey(body.source || order.source || 'direct');
     }
 
     const existing = await getOrder(env, order.id);
@@ -5057,12 +6128,17 @@ export default {
       await addUserOrder(env, order.user.id, order.id);
     }
 
+    if (normalizeStatus(order.status) === 'received') {
+      await scheduleOrderWarranty(env, order);
+    }
+
     if (isNew && !manager && !isTestOrder(order)) {
       // Заказ уже сохранён: сбой уведомления или аналитики не должен
       // превращать успешное оформление в ошибку.
       await Promise.allSettled([
         notifyManager(env, order),
         recordOrderAnalytics(env, order),
+        sendUpsellOffer(env, order),
         order.user?.id ? env.ORDERS_KV.delete(cartKey(order.user.id)) : Promise.resolve()
       ]);
     }
@@ -5071,17 +6147,19 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
-    // Вебхуки, брони и рассылки — каждые 2 минуты; корзины — раз в час.
+    // Вебхуки, брони и рассылки — каждые 15 минут; корзины и контент — раз в час.
     ctx.waitUntil(ensureTelegramWebhooks(env, WORKER_URL).catch(() => {}));
     ctx.waitUntil(releaseExpiredReservations(env).catch(() => {}));
     ctx.waitUntil(processBroadcasts(env).catch(() => {}));
 
     if (event.cron === '0 * * * *') {
       ctx.waitUntil(sendCartReminders(env).catch(() => {}));
+      ctx.waitUntil(sendContentReminders(env).catch(() => {}));
     }
 
     if (event.cron === '0 14 * * *') {
       ctx.waitUntil(sendDailyReport(env));
+      ctx.waitUntil(sendWarrantyReminders(env).catch(() => {}));
     }
   }
 };

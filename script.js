@@ -123,6 +123,19 @@ const analyticsRecent = new Map();
 let analyticsTimer = null;
 let analyticsReady = false;
 
+// --- ПФ ПАНЕЛЬ (МЕНЕДЖЕР) ---
+let managerPanelData = null;
+let managerPanelFetchedAt = 0;
+let managerPanelLoading = false;
+let managerPanelTab = 'overview';
+let managerCosts = {};
+let diagnosticsData = null;
+let diagnosticsFetchedAt = 0;
+let diagnosticsLoading = false;
+let pfContentProductId = null;
+let trafficSource = '';
+const TRAFFIC_SOURCE_KEY = 'pf_traffic_source';
+
 // --- ЭФФЕКТЫ ---
 let catalogAnimated = false;const soundState = {
   enabled: localStorage.getItem('pf_sound') !== 'off',
@@ -181,6 +194,33 @@ function scheduleAnalyticsFlush() {
   }, ANALYTICS_FLUSH_DELAY);
 }
 
+function getTrafficSource() {
+  if (trafficSource) return trafficSource;
+  try {
+    const params = new URLSearchParams(location.search);
+    let src = params.get('src') || params.get('utm_source') || '';
+    if (!src) {
+      const startParam = ensureTelegramApp?.()?.initDataUnsafe?.start_param || '';
+      if (startParam && String(startParam).toLowerCase() !== 'manager') src = startParam;
+    }
+    src = String(src || '').toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
+    if (src) {
+      trafficSource = src;
+      localStorage.setItem(TRAFFIC_SOURCE_KEY, JSON.stringify({ src, at: Date.now() }));
+    } else {
+      const stored = JSON.parse(localStorage.getItem(TRAFFIC_SOURCE_KEY) || 'null');
+      if (stored?.src && Date.now() - Number(stored.at || 0) < 30 * 24 * 60 * 60 * 1000) {
+        trafficSource = String(stored.src).slice(0, 40);
+      } else {
+        trafficSource = 'direct';
+      }
+    }
+  } catch (error) {
+    trafficSource = 'direct';
+  }
+  return trafficSource;
+}
+
 function flushAnalytics() {
   if (!ANALYTICS_TRACK_URL || !analyticsQueue.length) return;
 
@@ -188,6 +228,7 @@ function flushAnalytics() {
   const payload = JSON.stringify({
     visitorId: getAnalyticsVisitorId(),
     initData: tg?.initData || '',
+    source: getTrafficSource(),
     events
   });
 
@@ -212,7 +253,7 @@ function flushAnalytics() {
 }
 
 function trackEvent(name, productId = '') {
-  if (!ANALYTICS_TRACK_URL) return;
+  if (!ANALYTICS_TRACK_URL || isManager) return;
 
   const id = productId === null || productId === undefined ? '' : String(productId);
 
@@ -235,6 +276,8 @@ function initAnalytics() {
   analyticsReady = true;
 
   getAnalyticsVisitorId();
+  getTrafficSource();
+  trackEvent('page_open');
 
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') flushAnalytics();
@@ -2276,6 +2319,7 @@ function createOrderRecord(totals, items, customer = null) {
     promoPercent: appliedPromoPercent,
     promoDiscount: totals.promoDiscountAmount || 0,
     total: totals.total,
+    source: getTrafficSource(),
     customer: customer ? {
       name: String(customer.name || '').trim(),
       phone: String(customer.phone || '').trim()
@@ -2364,7 +2408,12 @@ function syncOrder(order) {
   fetch(ORDERS_ENDPOINT, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ type: 'order', order, initData: ensureTelegramApp()?.initData || '' }),
+    body: JSON.stringify({
+      type: 'order',
+      order,
+      source: getTrafficSource(),
+      initData: ensureTelegramApp()?.initData || ''
+    }),
     keepalive: true
   }).catch(() => {
     // синхронизация не должна мешать оформлению
@@ -3118,6 +3167,7 @@ async function loadProducts() {
     handleDeepLink();
     loadProductOverrides();
     if (currentView === 'edit') renderEditList();
+    if (managerPanelData) renderPfContentGenerator(managerPanelData);
 
     if (drops > 0) {
       notifyPriceDrops(drops);
@@ -4068,8 +4118,12 @@ function renderAnalytics(stats) {
       order: Number(item.order) || 0
     };
   });
+  const sources = Array.isArray(stats?.sources) ? stats.sources : [];
 
-  const hasData = (Number(funnel.view) || 0) > 0 || (Number(events.order_created) || 0) > 0;
+  const hasData = (Number(funnel.view) || 0) > 0
+    || (Number(events.order_created) || 0) > 0
+    || (Number(events.page_open) || 0) > 0
+    || sources.length > 0;
 
   if (!hasData) {
     body.innerHTML = `
@@ -4111,6 +4165,18 @@ function renderAnalytics(stats) {
           <span class="analytics-rate-label">${escapeHtml(label)}</span>
         </div>`).join('')}
     </div>
+    ${sources.length ? `
+      <div class="analytics-section-title">ИСТОЧНИКИ / КАНАЛ</div>
+      <div class="analytics-sources">
+        ${sources.map(item => `
+          <div class="analytics-source">
+            <div>
+              <div class="analytics-source-name">${escapeHtml(item.source || 'direct')}</div>
+              <div class="analytics-source-meta">${Number(item.visits) || 0} визитов · ${Number(item.orders) || 0} заказов · ${analyticsPct(item.conversion)}</div>
+            </div>
+            <div class="analytics-source-values">${formatPrice(Number(item.revenue) || 0)}</div>
+          </div>`).join('')}
+      </div>` : ''}
     <div class="analytics-section-title">ПО ДНЯМ</div>
     <div class="analytics-days">
       ${daily.map(day => `
@@ -4365,6 +4431,1036 @@ function openHistory() {
   playSound('tap');
   triggerHaptic('selection');
   loadHistory();
+}
+
+// ============================================================
+// ПФ ПАНЕЛЬ (МЕНЕДЖЕР)
+// ============================================================
+
+async function pfApiPost(payload) {
+  const initData = ensureTelegramApp()?.initData || tg?.initData || '';
+  const response = await fetch(ORDERS_ENDPOINT, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...payload, initData })
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const error = new Error(data.error || `HTTP ${response.status}`);
+    error.code = data.error || '';
+    throw error;
+  }
+  return data;
+}
+
+function pfErrorMessage(error) {
+  const labels = {
+    manager_only: 'Нет прав менеджера',
+    invalid_cost: 'Проверьте закупочную цену',
+    invalid_user: 'Не выбран клиент',
+    invalid_date: 'Укажите дату и время',
+    invalid_content: 'Не удалось удалить запись',
+    invalid_reservation: 'Бронь не найдена',
+    not_found: 'Запись не найдена',
+    already_processed: 'Бронь уже обработана',
+    out_of_stock: 'Товар уже распродан',
+    not_active: 'Бронь не активна',
+    kit_cost_derived: 'Закупка комплекта считается по составу'
+  };
+  return labels[error?.code] || 'Не удалось выполнить действие';
+}
+
+function updateCostInputsFromPanel() {
+  document.querySelectorAll('[data-edit-field="cost"]').forEach(input => {
+    if (document.activeElement === input) return;
+    const card = input.closest('[data-edit-id]');
+    const id = card?.dataset.editId;
+    if (!id || managerCosts[id] === undefined) return;
+    input.value = Number(managerCosts[id]) || 0;
+  });
+}
+
+function renderPfOverview(data) {
+  const box = document.getElementById('pfOverviewQuick');
+  if (!box || !data) return;
+
+  const overview = data.overview || {};
+  const finance = data.finance || {};
+  const today = finance.today || {};
+  const week = finance.week || {};
+
+  box.innerHTML = `
+    <div class="pf-stats-grid">
+      <div class="pf-stat">
+        <div class="pf-stat-label">Выручка сегодня</div>
+        <div class="pf-stat-value">${formatPrice(today.revenue || 0)}</div>
+        <div class="pf-stat-sub">${Number(today.orders) || 0} заказов · прибыль ${formatPrice(today.profit || 0)}</div>
+      </div>
+      <div class="pf-stat">
+        <div class="pf-stat-label">Прибыль за 7 дней</div>
+        <div class="pf-stat-value ${Number(week.profit) < 0 ? 'bad' : 'good'}">${formatPrice(week.profit || 0)}</div>
+        <div class="pf-stat-sub">выручка ${formatPrice(week.revenue || 0)} · маржа ${Number(week.margin) || 0}%</div>
+      </div>
+      <div class="pf-stat">
+        <div class="pf-stat-label">Новые заказы</div>
+        <div class="pf-stat-value ${Number(overview.newOrders) ? 'warn' : ''}">${Number(overview.newOrders) || 0}</div>
+        <div class="pf-stat-sub">ждут подтверждения</div>
+      </div>
+      <div class="pf-stat">
+        <div class="pf-stat-label">Брони 24 часа</div>
+        <div class="pf-stat-value ${Number(overview.pendingReservations) ? 'warn' : ''}">${(Number(overview.pendingReservations) || 0) + (Number(overview.activeReservations) || 0)}</div>
+        <div class="pf-stat-sub">ждут оплату: ${Number(overview.pendingReservations) || 0} · активны: ${Number(overview.activeReservations) || 0}</div>
+      </div>
+      <div class="pf-stat">
+        <div class="pf-stat-label">Клиенты</div>
+        <div class="pf-stat-value">${Number(overview.customers) || 0}</div>
+        <div class="pf-stat-sub">в CRM lite</div>
+      </div>
+      <div class="pf-stat">
+        <div class="pf-stat-label">Низкий остаток</div>
+        <div class="pf-stat-value ${Number(overview.lowStock) ? 'warn' : ''}">${Number(overview.lowStock) || 0}</div>
+        <div class="pf-stat-sub">позиций ≤ 1 шт.</div>
+      </div>
+      <div class="pf-stat">
+        <div class="pf-stat-label">Гарантия</div>
+        <div class="pf-stat-value ${Number(overview.warrantiesSoon) ? 'warn' : ''}">${Number(overview.warrantiesSoon) || 0}</div>
+        <div class="pf-stat-sub">скоро заканчивается</div>
+      </div>
+      <div class="pf-stat">
+        <div class="pf-stat-label">Контент</div>
+        <div class="pf-stat-value">${Number(overview.contentUpcoming) || 0}</div>
+        <div class="pf-stat-sub">публикаций в плане</div>
+      </div>
+    </div>
+    <div class="pf-meta">Закупка на складе: <strong>${formatPrice(finance.stockCost || 0)}</strong> · в рознице: <strong>${formatPrice(finance.stockRetail || 0)}</strong> · потенциал: <strong>${formatPrice(finance.stockPotentialProfit || 0)}</strong></div>
+    <div class="pf-actions">
+      <button type="button" class="pf-btn pf-btn--small" data-pf-jump="customers">Клиенты</button>
+      <button type="button" class="pf-btn pf-btn--small" data-pf-jump="reservations">Брони</button>
+      <button type="button" class="pf-btn pf-btn--small" data-pf-jump="content">Контент</button>
+      <button type="button" class="pf-btn pf-btn--small" data-pf-jump="money">Деньги</button>
+      <button type="button" class="pf-btn pf-btn--small" data-pf-jump="diagnostics">Диагностика</button>
+    </div>`;
+}
+
+function renderPfCustomers(data) {
+  const list = document.getElementById('pfCustomersList');
+  if (!list) return;
+
+  if (!data) {
+    list.innerHTML = '<div class="pf-loading">Загружаем клиентов…</div>';
+    return;
+  }
+
+  const query = String(document.getElementById('pfCustomerSearch')?.value || '').trim().toLowerCase();
+  const all = Array.isArray(data.customers) ? data.customers : [];
+  const filtered = !query ? all : all.filter(customer => [
+    customer.name,
+    customer.username,
+    customer.phone,
+    customer.id,
+    (customer.tags || []).join(' '),
+    customer.note
+  ].some(value => String(value || '').toLowerCase().includes(query)));
+
+  if (!filtered.length) {
+    list.innerHTML = `<div class="pf-empty">${all.length ? 'По запросу ничего не найдено.' : 'Клиентов пока нет. Они появятся после первых заказов, сообщений боту или добавлений в избранное.'}</div>`;
+    return;
+  }
+
+  list.innerHTML = filtered.slice(0, 80).map(customer => `
+    <article class="pf-card pf-customer-card" data-customer-id="${escapeHtml(customer.id)}">
+      <div class="pf-card-head">
+        <div>
+          <div class="pf-card-title">${escapeHtml(customer.name)}</div>
+          <div class="pf-card-sub">${customer.username ? `@${escapeHtml(customer.username)} · ` : ''}ID ${escapeHtml(customer.id)}${customer.phone ? ` · ${escapeHtml(customer.phone)}` : ''}</div>
+        </div>
+        <button type="button" class="pf-btn pf-btn--small" data-pf-customer-open="${escapeHtml(customer.id)}">Карточка</button>
+      </div>
+      <div class="pf-meta">
+        Заказов: <strong>${Number(customer.orders) || 0}</strong> · Сумма: <strong>${formatPrice(customer.total || 0)}</strong>${customer.favoritesCount ? ` · В избранном: ${Number(customer.favoritesCount)}` : ''}${customer.lastOrderAt ? ` · Последний: ${escapeHtml(inboxTime(customer.lastOrderAt))}` : ''}
+      </div>
+      ${(customer.tags || []).length ? `<div class="pf-row pf-tags-row">${customer.tags.map(tag => `<span class="pf-chip pf-chip--accent">${escapeHtml(tag)}</span>`).join('')}</div>` : ''}
+      ${customer.note ? `<div class="pf-meta">Заметка: ${escapeHtml(customer.note)}</div>` : ''}
+      <details>
+        <summary>Заметка и теги</summary>
+        <form class="pf-customer-form" data-crm-form data-user-id="${escapeHtml(customer.id)}">
+          <label class="pf-field"><span>ТЕГИ (ЧЕРЕЗ ЗАПЯТУЮ)</span>
+            <input type="text" data-crm-tags maxlength="300" value="${escapeHtml((customer.tags || []).join(', '))}" placeholder="vip, постоянный, опт">
+          </label>
+          <label class="pf-field pf-field--wide"><span>ЗАМЕТКА</span>
+            <textarea rows="3" data-crm-note maxlength="1000" placeholder="Что важно помнить о клиенте">${escapeHtml(customer.note || '')}</textarea>
+          </label>
+          <button type="submit" class="pf-btn pf-btn--primary pf-btn--small">СОХРАНИТЬ</button>
+        </form>
+      </details>
+    </article>`).join('');
+}
+
+async function saveCrmForm(form) {
+  const userId = form?.dataset.userId;
+  if (!userId || !ORDERS_ENDPOINT) return;
+  const button = form.querySelector('button[type="submit"]');
+  const tags = form.querySelector('[data-crm-tags]')?.value || '';
+  const note = form.querySelector('[data-crm-note]')?.value || '';
+  if (button) {
+    button.disabled = true;
+    button.textContent = 'СОХРАНЯЕМ…';
+  }
+  try {
+    const data = await pfApiPost({ type: 'crm-update', userId, tags, note });
+    if (managerPanelData?.customers) {
+      const customer = managerPanelData.customers.find(item => String(item.id) === String(userId));
+      if (customer) {
+        customer.tags = Array.isArray(data.customer?.tags) ? data.customer.tags : [];
+        customer.note = String(data.customer?.note || '');
+        customer.crmUpdatedAt = data.customer?.updatedAt || new Date().toISOString();
+      }
+    }
+    renderPfCustomers(managerPanelData);
+    showToast('Клиент сохранён', 'success');
+    playSound('success');
+    triggerHaptic('success');
+  } catch (error) {
+    showToast(pfErrorMessage(error), 'error');
+  } finally {
+    if (button) {
+      button.disabled = false;
+      button.textContent = 'СОХРАНИТЬ';
+    }
+  }
+}
+
+function renderPfReservations(data) {
+  const box = document.getElementById('pfReservationsList');
+  if (!box) return;
+
+  if (!data) {
+    box.innerHTML = '<div class="pf-loading">Загружаем брони…</div>';
+    return;
+  }
+
+  const items = Array.isArray(data.reservations) ? data.reservations : [];
+  if (!items.length) {
+    box.innerHTML = '<div class="pf-empty">Активных броней нет. Новые заявки появятся здесь и в боте.</div>';
+    return;
+  }
+
+  box.innerHTML = items.map(item => `
+    <article class="pf-card">
+      <div class="pf-card-head">
+        <div>
+          <div class="pf-card-title">${escapeHtml(item.productTitle)}</div>
+          <div class="pf-card-sub">${escapeHtml(item.user?.name || 'Клиент')}${item.user?.username ? ` · @${escapeHtml(item.user.username)}` : ''} · ${formatPrice(item.price)}</div>
+        </div>
+        <span class="pf-chip ${item.status === 'active' ? 'pf-chip--accent' : 'pf-chip--warn'}">${item.status === 'active' ? 'АКТИВНА' : 'ЖДЁТ ОПЛАТУ'}</span>
+      </div>
+      <div class="pf-meta">
+        Депозит: <strong>${formatPrice(item.deposit)}</strong> · ${item.status === 'active' ? 'до' : 'заявка истекает'} ${escapeHtml(inboxTime(item.expiresAt))} · осталось ${Number(item.hoursLeft) || 0} ч
+      </div>
+      <div class="pf-actions">
+        ${item.status === 'pending' ? `<button type="button" class="pf-btn pf-btn--primary pf-btn--small" data-reservation-action="confirm" data-reservation-id="${escapeHtml(item.id)}">ОПЛАТА ПОЛУЧЕНА</button>` : ''}
+        ${item.status === 'active' ? `<button type="button" class="pf-btn pf-btn--primary pf-btn--small" data-reservation-action="complete" data-reservation-id="${escapeHtml(item.id)}">ВЫДАНО</button>` : ''}
+        <button type="button" class="pf-btn pf-btn--danger pf-btn--small" data-reservation-action="cancel" data-reservation-id="${escapeHtml(item.id)}">ОТМЕНИТЬ</button>
+      </div>
+    </article>`).join('');
+}
+
+async function applyPanelReservation(reservationId, action, button) {
+  if (!ORDERS_ENDPOINT) return;
+  if (button) button.disabled = true;
+  try {
+    await pfApiPost({ type: 'reservation', reservationId, action });
+    showToast(action === 'confirm' ? 'Оплата принята — бронь на 24 часа' : (action === 'complete' ? 'Товар выдан, гарантия 14 дней' : 'Бронь отменена'), 'success');
+    playSound('success');
+    triggerHaptic('success');
+    await fetchManagerPanel(true);
+    loadManagerInbox(true);
+  } catch (error) {
+    showToast(pfErrorMessage(error), 'error');
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+function handlePanelReservationClick(button) {
+  const reservationId = button.dataset.reservationId;
+  const action = button.dataset.reservationAction;
+  if (!reservationId || !action) return;
+
+  if (action === 'cancel') {
+    openConfirm({
+      title: 'Отменить бронь?',
+      text: 'Товар вернётся в наличие, покупатель получит уведомление. Предоплату вернёт менеджер.',
+      confirmText: 'ОТМЕНИТЬ БРОНЬ',
+      icon: 'trash',
+      onConfirm: () => applyPanelReservation(reservationId, action, button)
+    });
+    return;
+  }
+  applyPanelReservation(reservationId, action, button);
+}
+
+function channelSourceInputValue() {
+  const input = document.getElementById('pfContentSource');
+  const raw = String(input?.value || 'tg').toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
+  return raw || 'direct';
+}
+
+function buildChannelLink(to) {
+  const source = channelSourceInputValue();
+  if (!ORDERS_ENDPOINT) {
+    return to.startsWith('product:')
+      ? `${location.origin}${location.pathname}?product=${to.split(':')[1]}&src=${source}`
+      : `${location.origin}${location.pathname}?src=${source}`;
+  }
+  return `${ORDERS_ENDPOINT}/go?src=${encodeURIComponent(source)}&to=${encodeURIComponent(to)}`;
+}
+
+function generateProductContent(product, source, productLink) {
+  const title = String(product?.title || 'Товар');
+  const price = Number(product?.price) || 0;
+  const oldPrice = Number(product?.oldPrice) || 0;
+  const priceLine = oldPrice > price && price > 0
+    ? `${formatPrice(price)} вместо ${formatPrice(oldPrice)}`
+    : formatPrice(price);
+  const gift = String(product?.gift_short || product?.gift_desc || '').replace('🎁', '').trim();
+  const rawDesc = String(product?.desc || '').trim();
+  const desc = rawDesc ? rawDesc.slice(0, 900) : '';
+  const kitParts = product?.kit ? (product.components || []).map(c => `${c.title} × ${c.qty || 1}`).join(' + ') : '';
+  const storeLink = buildChannelLink('store');
+  const link = productLink || buildChannelLink(`product:${product?.id || ''}`);
+
+  const tgLines = [
+    `🔥 ${title}`,
+    priceLine,
+    kitParts ? `В комплекте: ${kitParts}` : '',
+    gift ? `🎁 Подарок: ${gift}` : '',
+    '',
+    desc,
+    '',
+    '✅ Гарантия 14 дней · проверка при получении',
+    '🚚 Доставка по России и самовывоз в Барнауле',
+    `Заказать: ${link}`
+  ].filter((line, index, arr) => line !== '' || (arr[index - 1] !== '' && arr[index + 1] !== ''));
+
+  const avito = [
+    title,
+    `Цена: ${formatPrice(price)}`,
+    kitParts ? `Комплект: ${kitParts}` : '',
+    gift ? `Подарок: ${gift}` : '',
+    '',
+    desc.slice(0, 1500),
+    '',
+    'Самовывоз: Барнаул, Павловский тракт, 307к3',
+    'Отправка по России через Авито Доставку.',
+    'Гарантия 14 дней, проверка при получении.'
+  ].filter(Boolean).join('\n');
+
+  const story = [
+    title,
+    priceLine,
+    gift ? `🎁 ${gift}` : 'Гарантия 14 дней',
+    'Заказывай в PF Store',
+    storeLink
+  ].join('\n');
+
+  const reel = [
+    'Сценарий клипа · 9:16 · 15–20 секунд',
+    '0–3 с: крупный план товара — «' + title + '»',
+    '3–8 с: детали или видео — «' + priceLine + '»',
+    gift ? '8–12 с: подарок — «' + gift + '»' : '8–12 с: гарантия 14 дней и проверка при получении',
+    '12–16 с: «Заказать в PF Store»',
+    '',
+    'СУБТИТРЫ · SRT',
+    '1',
+    '00:00:00,000 --> 00:00:03,000',
+    title,
+    '2',
+    '00:00:03,000 --> 00:00:08,000',
+    priceLine,
+    '3',
+    '00:00:08,000 --> 00:00:12,000',
+    gift ? `Подарок: ${gift}` : 'Гарантия 14 дней',
+    '4',
+    '00:00:12,000 --> 00:00:16,000',
+    'Заказать в PF Store'
+  ].join('\n');
+
+  return { telegram: tgLines.join('\n'), avito, story, reel, link, source };
+}
+
+function renderPfContentTexts() {
+  const select = document.getElementById('pfContentProduct');
+  if (!select) return;
+  const product = products.find(item => String(item.id) === String(select.value))
+    || (managerPanelData?.products || []).find(item => String(item.id) === String(select.value));
+  if (!product) return;
+
+  pfContentProductId = select.value;
+  const source = channelSourceInputValue();
+  const content = generateProductContent(product, source);
+
+  const linkInput = document.getElementById('pfContentStoreLink');
+  if (linkInput) linkInput.value = buildChannelLink('store');
+
+  const map = {
+    pfGenTelegram: content.telegram,
+    pfGenAvito: content.avito,
+    pfGenStory: content.story,
+    pfGenReel: content.reel
+  };
+  Object.entries(map).forEach(([id, value]) => {
+    const field = document.getElementById(id);
+    if (field) field.value = value;
+  });
+}
+
+function renderPfContentGenerator(data) {
+  const host = document.getElementById('pfContentGenerator');
+  if (!host) return;
+
+  const items = (products.length ? products : (data?.products || []))
+    .filter(product => product && !product.invalid);
+  if (!items.length) {
+    host.innerHTML = '<div class="pf-empty">Сначала добавьте товар в каталог — здесь появятся готовые тексты.</div>';
+    return;
+  }
+
+  const selected = items.find(product => String(product.id) === String(pfContentProductId)) || items[0];
+  pfContentProductId = String(selected.id);
+  const source = getTrafficSource() === 'direct' ? 'tg' : getTrafficSource();
+
+  host.innerHTML = `
+    <div class="pf-card pf-gen-controls">
+      <label class="pf-field"><span>ТОВАР ДЛЯ КОНТЕНТА</span>
+        <select id="pfContentProduct">
+          ${items.map(product => `<option value="${escapeHtml(String(product.id))}"${String(product.id) === String(selected.id) ? ' selected' : ''}>${escapeHtml(product.title)} · ${formatPrice(product.price)}${product.kit ? ' · комплект' : ''}</option>`).join('')}
+        </select>
+      </label>
+      <div class="pf-form-grid">
+        <label class="pf-field"><span>МЕТКА ИСТОЧНИКА</span>
+          <input id="pfContentSource" type="text" maxlength="40" value="${escapeHtml(source)}" placeholder="tg, avito, vk, story">
+        </label>
+        <label class="pf-field"><span>ССЫЛКА НА МАГАЗИН</span>
+          <input id="pfContentStoreLink" type="text" readonly value="${escapeHtml(buildChannelLink('store'))}">
+        </label>
+      </div>
+      <p class="pf-card-sub">Ссылка с меткой источника считается в аналитике и воронке канала. Для Авито ссылку не вставляем — там она не нужна.</p>
+    </div>
+    <div class="pf-gen-card">
+      <div class="pf-gen-head"><span class="pf-gen-title">ПОСТ TELEGRAM</span><button type="button" class="pf-btn pf-btn--small" data-copy-target="pfGenTelegram">КОПИРОВАТЬ</button></div>
+      <textarea id="pfGenTelegram" class="pf-gen-text" readonly></textarea>
+    </div>
+    <div class="pf-gen-card">
+      <div class="pf-gen-head"><span class="pf-gen-title">ОБЪЯВЛЕНИЕ АВИТО</span><button type="button" class="pf-btn pf-btn--small" data-copy-target="pfGenAvito">КОПИРОВАТЬ</button></div>
+      <textarea id="pfGenAvito" class="pf-gen-text" readonly></textarea>
+    </div>
+    <div class="pf-gen-card">
+      <div class="pf-gen-head"><span class="pf-gen-title">СТОРИС</span><button type="button" class="pf-btn pf-btn--small" data-copy-target="pfGenStory">КОПИРОВАТЬ</button></div>
+      <textarea id="pfGenStory" class="pf-gen-text pf-gen-text--short" readonly></textarea>
+    </div>
+    <div class="pf-gen-card">
+      <div class="pf-gen-head"><span class="pf-gen-title">КЛИП + СУБТИТРЫ (SRT)</span><button type="button" class="pf-btn pf-btn--small" data-copy-target="pfGenReel">КОПИРОВАТЬ</button></div>
+      <textarea id="pfGenReel" class="pf-gen-text" readonly></textarea>
+      <p class="pf-card-sub">Нарежьте ролик бесплатно в галерее/Telegram и вставьте субтитры по таймкодам — без платных сервисов.</p>
+    </div>
+    <div class="pf-actions">
+      <button type="button" class="pf-btn pf-btn--primary pf-btn--small" data-content-to-plan>ПЕРЕНЕСТИ В КАЛЕНДАРЬ</button>
+    </div>`;
+
+  renderPfContentTexts();
+}
+
+function renderPfContentPlan(data) {
+  const list = document.getElementById('pfContentPlanList');
+  if (!list) return;
+
+  if (!data) {
+    list.innerHTML = '<div class="pf-loading">Загружаем календарь…</div>';
+    return;
+  }
+
+  const plans = Array.isArray(data.contentPlan) ? [...data.contentPlan] : [];
+  if (!plans.length) {
+    list.innerHTML = '<div class="pf-empty">Календарь пуст. Сгенерируйте текст выше и запланируйте публикацию.</div>';
+    return;
+  }
+
+  const kindLabels = { post: 'Пост Telegram', story: 'Сторис', reel: 'Клип / Reels', avito: 'Авито', reminder: 'Напоминание' };
+  const now = Date.now();
+
+  list.innerHTML = plans
+    .sort((a, b) => new Date(b.remindAt || 0) - new Date(a.remindAt || 0))
+    .map(item => {
+      const sent = Boolean(item.sentAt);
+      const overdue = !sent && new Date(item.remindAt || 0).getTime() < now;
+      const textId = `pfPlanText-${item.id}`;
+      return `
+        <article class="pf-card pf-plan-card ${sent ? 'pf-plan-card--sent' : ''}">
+          <div class="pf-card-head">
+            <div>
+              <div class="pf-plan-date">${escapeHtml(formatStoreDateTime(item.remindAt))}</div>
+              <div class="pf-card-title">${escapeHtml(item.title || 'Публикация')}</div>
+              <div class="pf-card-sub">${escapeHtml(kindLabels[item.kind] || item.kind || 'Пост')}${item.productTitle ? ` · ${escapeHtml(item.productTitle)}` : ''}</div>
+            </div>
+            <span class="pf-chip ${sent ? '' : 'pf-chip--accent'}">${sent ? 'ОТПРАВЛЕНО' : (overdue ? 'ПРОСРОЧЕНО' : 'ЗАПЛАНИРОВАНО')}</span>
+          </div>
+          ${item.text ? `<textarea id="${escapeHtml(textId)}" class="pf-gen-text pf-gen-text--short" readonly>${escapeHtml(item.text)}</textarea>` : ''}
+          <div class="pf-actions">
+            ${item.text ? `<button type="button" class="pf-btn pf-btn--small" data-copy-target="${escapeHtml(textId)}">КОПИРОВАТЬ</button>` : ''}
+            <button type="button" class="pf-btn pf-btn--danger pf-btn--small" data-plan-delete="${escapeHtml(item.id)}">УДАЛИТЬ</button>
+          </div>
+        </article>`;
+    }).join('');
+}
+
+async function addContentPlanItem() {
+  if (!ORDERS_ENDPOINT) return;
+  const titleInput = document.getElementById('pfPlanTitle');
+  const kindInput = document.getElementById('pfPlanKind');
+  const dateInput = document.getElementById('pfPlanDate');
+  const textInput = document.getElementById('pfPlanText');
+  const button = document.getElementById('pfPlanAdd');
+
+  const dateValue = String(dateInput?.value || '').trim();
+  const remindDate = dateValue ? new Date(dateValue) : null;
+  if (!remindDate || Number.isNaN(remindDate.getTime())) {
+    showToast('Укажите дату и время публикации', 'error');
+    dateInput?.focus();
+    return;
+  }
+
+  const product = products.find(item => String(item.id) === String(pfContentProductId));
+  const title = String(titleInput?.value || '').trim() || product?.title || 'Публикация';
+  const text = String(textInput?.value || '').trim();
+
+  if (button) {
+    button.disabled = true;
+    button.textContent = 'ДОБАВЛЯЕМ…';
+  }
+
+  try {
+    const data = await pfApiPost({
+      type: 'content-add',
+      title,
+      kind: kindInput?.value || 'post',
+      remindAt: remindDate.toISOString(),
+      text,
+      productId: product ? String(product.id) : '',
+      productTitle: product?.title || ''
+    });
+    if (managerPanelData) {
+      managerPanelData.contentPlan = Array.isArray(managerPanelData.contentPlan) ? managerPanelData.contentPlan : [];
+      managerPanelData.contentPlan.push(data.item);
+      renderPfContentPlan(managerPanelData);
+      if (managerPanelData.overview) managerPanelData.overview.contentUpcoming = (Number(managerPanelData.overview.contentUpcoming) || 0) + 1;
+      renderPfOverview(managerPanelData);
+    }
+    if (titleInput) titleInput.value = '';
+    if (textInput) textInput.value = '';
+    if (dateInput) dateInput.value = '';
+    showToast('Добавлено в контент-календарь', 'success');
+    playSound('success');
+    triggerHaptic('success');
+  } catch (error) {
+    showToast(pfErrorMessage(error), 'error');
+  } finally {
+    if (button) {
+      button.disabled = false;
+      button.textContent = 'ДОБАВИТЬ В КАЛЕНДАРЬ';
+    }
+  }
+}
+
+async function deleteContentPlanItem(itemId, button) {
+  if (!itemId || !ORDERS_ENDPOINT) return;
+  if (button) button.disabled = true;
+  try {
+    await pfApiPost({ type: 'content-delete', id: itemId });
+    if (managerPanelData?.contentPlan) {
+      managerPanelData.contentPlan = managerPanelData.contentPlan.filter(item => String(item.id) !== String(itemId));
+      renderPfContentPlan(managerPanelData);
+      if (managerPanelData.overview) managerPanelData.overview.contentUpcoming = managerPanelData.contentPlan.filter(item => !item.sentAt).length;
+      renderPfOverview(managerPanelData);
+    }
+    showToast('Удалено из календаря', 'success');
+  } catch (error) {
+    showToast(pfErrorMessage(error), 'error');
+    if (button) button.disabled = false;
+  }
+}
+
+function renderPfCalc() {
+  const result = document.getElementById('pfCalcResult');
+  if (!result) return;
+  const cost = Math.max(0, Number(document.getElementById('pfCalcCost')?.value) || 0);
+  const price = Math.max(0, Number(document.getElementById('pfCalcPrice')?.value) || 0);
+  const minMargin = Math.max(0, Math.min(95, Number(document.getElementById('pfCalcMargin')?.value) || 0));
+
+  if (!price) {
+    result.innerHTML = 'Укажите цену продажи — покажем максимальную скидку.';
+    return;
+  }
+
+  const profit = price - cost;
+  const marginNow = price > 0 ? (profit / price) * 100 : 0;
+  const breakEven = price > 0 ? Math.max(0, (profit / price) * 100) : 0;
+  const minPrice = minMargin <= 0 ? cost : cost / (1 - minMargin / 100);
+  const maxDiscount = Math.max(0, price - minPrice);
+  const maxDiscountPct = price > 0 ? Math.max(0, Math.min(100, (maxDiscount / price) * 100)) : 0;
+  const round1 = value => Math.round(value * 10) / 10;
+
+  const lines = [
+    `<div>Сейчас: прибыль <strong>${formatPrice(profit)}</strong> · маржа <strong>${round1(marginNow)}%</strong></div>`,
+    `<div>Безубыточная скидка: <strong>${round1(breakEven)}%</strong> (${formatPrice(Math.max(0, price - cost))})</div>`,
+    cost > 0
+      ? `<div class="pf-calc-main">Макс. скидка при марже ${round1(minMargin)}%: ${formatPrice(maxDiscount)} · ${round1(maxDiscountPct)}%</div><div>Минимальная цена: <strong>${formatPrice(Math.min(price, minPrice))}</strong></div>`
+      : '<div class="pf-calc-bad">Укажите закупочную цену — без неё нельзя посчитать безопасную скидку.</div>',
+    profit < 0 ? '<div class="pf-calc-bad">Сейчас цена ниже закупки — продажа в минус.</div>' : ''
+  ];
+  result.innerHTML = lines.filter(Boolean).join('');
+}
+
+function fillPfCalcFromProduct(productId) {
+  const product = (managerPanelData?.products || []).find(item => String(item.id) === String(productId));
+  if (!product) return;
+  const costInput = document.getElementById('pfCalcCost');
+  const priceInput = document.getElementById('pfCalcPrice');
+  if (costInput) costInput.value = Number(product.cost) || 0;
+  if (priceInput) priceInput.value = Number(product.price) || 0;
+  renderPfCalc();
+}
+
+function renderPfMoney(data) {
+  const box = document.getElementById('pfMoney');
+  if (!box) return;
+
+  if (!data) {
+    box.innerHTML = '<div class="pf-loading">Считаем деньги…</div>';
+    return;
+  }
+
+  const finance = data.finance || {};
+  const periods = [
+    ['Сегодня', finance.today],
+    ['7 дней', finance.week],
+    ['Этот месяц', finance.month],
+    ['Всё время', finance.all]
+  ];
+  const productRows = Array.isArray(data.products) ? data.products : [];
+  const costRows = productRows.filter(item => !item.kit).sort((a, b) => (Number(b.stock) || 0) - (Number(a.stock) || 0));
+  const calcOptions = productRows.map(item => `<option value="${escapeHtml(item.id)}">${escapeHtml(item.title)}${item.kit ? ' · комплект' : ''}</option>`).join('');
+  const recent = Array.isArray(finance.recentOrders) ? finance.recentOrders : [];
+
+  box.innerHTML = `
+    <div class="pf-stats-grid">
+      ${periods.map(([label, period]) => `
+        <div class="pf-stat">
+          <div class="pf-stat-label">${label}</div>
+          <div class="pf-stat-value ${Number(period?.profit) < 0 ? 'bad' : ''}">${formatPrice(period?.profit || 0)}</div>
+          <div class="pf-stat-sub">выручка ${formatPrice(period?.revenue || 0)} · закупка ${formatPrice(period?.cost || 0)} · маржа ${Number(period?.margin) || 0}% · ${Number(period?.orders) || 0} зак.</div>
+        </div>`).join('')}
+      <div class="pf-stat">
+        <div class="pf-stat-label">Закупка на складе</div>
+        <div class="pf-stat-value">${formatPrice(finance.stockCost || 0)}</div>
+        <div class="pf-stat-sub">в рознице ${formatPrice(finance.stockRetail || 0)} · потенциал ${formatPrice(finance.stockPotentialProfit || 0)}</div>
+      </div>
+    </div>
+
+    <div class="pf-card">
+      <div class="pf-card-title">Калькулятор максимальной скидки</div>
+      <p class="pf-card-sub">Показывает, какую скидку можно дать, чтобы не уйти ниже нужной маржи.</p>
+      <label class="pf-field"><span>ТОВАР</span><select id="pfCalcProduct">${calcOptions || '<option value="">Нет товаров</option>'}</select></label>
+      <div class="pf-form-grid">
+        <label class="pf-field"><span>ЗАКУПКА, ₽</span><input id="pfCalcCost" type="number" min="0" max="1000000" step="1" inputmode="numeric" value="0"></label>
+        <label class="pf-field"><span>ЦЕНА ПРОДАЖИ, ₽</span><input id="pfCalcPrice" type="number" min="0" max="1000000" step="1" inputmode="numeric" value="0"></label>
+        <label class="pf-field"><span>МИН. МАРЖА, %</span><input id="pfCalcMargin" type="number" min="0" max="95" step="1" inputmode="numeric" value="20"></label>
+      </div>
+      <div id="pfCalcResult" class="pf-calc-result"></div>
+    </div>
+
+    <div class="pf-card">
+      <div class="pf-card-title">Закупка и маржа по товарам</div>
+      <p class="pf-card-sub">Закупочные цены не попадают на витрину и видны только менеджеру. Для комплекта закупка считается по составу.</p>
+      <div class="pf-cost-list">
+        ${costRows.length ? costRows.map(item => `
+          <div class="pf-cost-row" data-cost-row="${escapeHtml(item.id)}">
+            <div class="pf-cost-info">
+              <div class="pf-cost-name">${escapeHtml(item.title)}</div>
+              <div class="pf-cost-meta">цена ${formatPrice(item.price)} · маржа ${formatPrice(item.marginRub)} (${Number(item.marginPct) || 0}%) · остаток ${Number(item.stock) || 0} шт.</div>
+            </div>
+            <input class="pf-cost-input" type="number" min="0" max="1000000" step="1" inputmode="numeric" data-money-cost="${escapeHtml(item.id)}" value="${Number(item.cost) || 0}" aria-label="Закупка ${escapeHtml(item.title)}">
+            <button type="button" class="pf-btn pf-btn--small" data-cost-save="${escapeHtml(item.id)}">OK</button>
+          </div>`).join('') : '<div class="pf-empty">Нет товаров в каталоге.</div>'}
+      </div>
+    </div>
+
+    <div class="pf-card">
+      <div class="pf-card-title">Последние заказы</div>
+      <div class="pf-list">
+        ${recent.length ? recent.map(order => `
+          <div class="pf-cost-row">
+            <div class="pf-cost-info">
+              <div class="pf-cost-name">${escapeHtml(order.id)} · ${formatPrice(order.total)}</div>
+              <div class="pf-cost-meta">${escapeHtml(formatStoreDateTime(order.createdAt))} · закупка ${formatPrice(order.cost)} · прибыль ${formatPrice(order.profit)}</div>
+              <div class="pf-meta">${escapeHtml((order.items || []).join(', '))}</div>
+            </div>
+          </div>`).join('') : '<div class="pf-empty">Заказов пока нет.</div>'}
+      </div>
+    </div>`;
+
+  const select = document.getElementById('pfCalcProduct');
+  if (select) select.value = productRows.some(item => String(item.id) === String(pfContentProductId))
+    ? String(pfContentProductId)
+    : (select.value || productRows[0]?.id || '');
+  fillPfCalcFromProduct(select?.value);
+  renderPfCalc();
+}
+
+async function saveCostFromMoney(button) {
+  const productId = button?.dataset.costSave;
+  const row = button?.closest('[data-cost-row]');
+  const input = row?.querySelector('[data-money-cost]');
+  if (!productId || !input || !ORDERS_ENDPOINT) return;
+
+  const cost = Math.max(0, Math.min(1000000, Math.round(Number(input.value) || 0)));
+  const name = row.querySelector('.pf-cost-name')?.textContent || `Товар ${productId}`;
+  button.disabled = true;
+  button.textContent = '…';
+  try {
+    await pfApiPost({ type: 'cost', productId, cost, title: name });
+    managerCosts[String(productId)] = cost;
+    showToast('Закупка сохранена', 'success');
+    await fetchManagerPanel(true);
+    updateCostInputsFromPanel();
+  } catch (error) {
+    showToast(pfErrorMessage(error), 'error');
+    button.disabled = false;
+    button.textContent = 'OK';
+  }
+}
+
+function renderPfSettings(data) {
+  const box = document.getElementById('pfBotSettings');
+  if (!box || !data) return;
+  const settings = data.settings || {};
+  box.innerHTML = `
+    <label class="pf-toggle">
+      <span>
+        <span class="pf-toggle-title">Апсейл-бот</span>
+        <span class="pf-toggle-sub">После нового заказа бот предложит покупателю подходящий товар из каталога.</span>
+      </span>
+      <input type="checkbox" data-setting-toggle="upsellEnabled" ${settings.upsellEnabled !== false ? 'checked' : ''}>
+    </label>
+    <label class="pf-toggle">
+      <span>
+        <span class="pf-toggle-title">Автоответы на частые вопросы</span>
+        <span class="pf-toggle-sub">Доставка, гарантия, самовывоз, оплата, наличие. В группе отвечает при упоминании бота.</span>
+      </span>
+      <input type="checkbox" data-setting-toggle="faqEnabled" ${settings.faqEnabled !== false ? 'checked' : ''}>
+    </label>`;
+}
+
+async function savePfSettings() {
+  if (!ORDERS_ENDPOINT) return;
+  const upsellEnabled = Boolean(document.querySelector('[data-setting-toggle="upsellEnabled"]')?.checked);
+  const faqEnabled = Boolean(document.querySelector('[data-setting-toggle="faqEnabled"]')?.checked);
+  try {
+    const data = await pfApiPost({ type: 'settings', upsellEnabled, faqEnabled });
+    if (managerPanelData) managerPanelData.settings = data.settings || { upsellEnabled, faqEnabled };
+    showToast('Настройки бота сохранены', 'success');
+    playSound('success');
+  } catch (error) {
+    showToast(pfErrorMessage(error), 'error');
+    if (managerPanelData) renderPfSettings(managerPanelData);
+  }
+}
+
+function renderDiagnostics(data) {
+  const box = document.getElementById('pfDiagnostics');
+  if (!box) return;
+
+  if (!data) {
+    box.innerHTML = '<div class="pf-loading">Проверяем системы…</div>';
+    return;
+  }
+
+  const overallLabels = { ok: 'ВСЁ РАБОТАЕТ', warn: 'ЕСТЬ ЗАМЕЧАНИЯ', fail: 'ЕСТЬ ОШИБКИ' };
+  box.innerHTML = `
+    <div class="pf-diag-head">
+      <span class="pf-diag-badge ${escapeHtml(data.overall || 'warn')}">${escapeHtml(overallLabels[data.overall] || 'ПРОВЕРЕНО')}</span>
+      <span class="pf-card-sub">${escapeHtml(inboxTime(data.checkedAt))}</span>
+    </div>
+    <div class="pf-checks">
+      ${(Array.isArray(data.checks) ? data.checks : []).map(check => `
+        <div class="pf-check ${escapeHtml(check.status || 'warn')}">
+          <span class="pf-check-dot" aria-hidden="true"></span>
+          <div class="pf-check-info">
+            <div class="pf-check-label">${escapeHtml(check.label || check.key || 'Проверка')}</div>
+            <div class="pf-check-detail">${escapeHtml(check.detail || '')}</div>
+          </div>
+        </div>`).join('')}
+    </div>
+    <div class="pf-actions">
+      <button type="button" class="pf-btn pf-btn--small" data-diagnostics-refresh>ПРОВЕРИТЬ СНОВА</button>
+    </div>`;
+}
+
+async function loadDiagnostics(force = false) {
+  const box = document.getElementById('pfDiagnostics');
+  if (!box || !isManager) return;
+  if (!ORDERS_ENDPOINT) {
+    box.innerHTML = '<div class="pf-empty">Диагностика доступна из Telegram-бота.</div>';
+    return;
+  }
+
+  if (!force && diagnosticsData && Date.now() - diagnosticsFetchedAt < 30000) {
+    renderDiagnostics(diagnosticsData);
+    return;
+  }
+  if (diagnosticsLoading) return;
+
+  diagnosticsLoading = true;
+  box.innerHTML = '<div class="pf-loading">Проверяем системы…</div>';
+  try {
+    const initData = encodeURIComponent(ensureTelegramApp()?.initData || tg?.initData || '');
+    const response = await fetch(`${ORDERS_ENDPOINT}/diagnostics?initData=${initData}`, { cache: 'no-store' });
+    if (!response.ok) throw new Error(`diagnostics_${response.status}`);
+    diagnosticsData = await response.json();
+    diagnosticsFetchedAt = Date.now();
+    renderDiagnostics(diagnosticsData);
+  } catch (error) {
+    box.innerHTML = '<div class="pf-empty">Не удалось выполнить диагностику. Откройте панель из Telegram-бота.</div>';
+  } finally {
+    diagnosticsLoading = false;
+  }
+}
+
+async function fetchManagerPanel(force = false) {
+  if (!isManager || !ORDERS_ENDPOINT) return null;
+  if (!force && managerPanelData && Date.now() - managerPanelFetchedAt < 15000) return managerPanelData;
+  if (managerPanelLoading) return managerPanelData;
+
+  managerPanelLoading = true;
+  try {
+    const initData = encodeURIComponent(ensureTelegramApp()?.initData || tg?.initData || '');
+    const response = await fetch(`${ORDERS_ENDPOINT}/panel?initData=${initData}`, { cache: 'no-store' });
+    if (!response.ok) throw new Error(`panel_${response.status}`);
+    const data = await response.json();
+    managerPanelData = data;
+    managerPanelFetchedAt = Date.now();
+    managerCosts = data.costs && typeof data.costs === 'object' ? data.costs : {};
+
+    renderPfOverview(data);
+    renderPfCustomers(data);
+    renderPfReservations(data);
+    renderPfContentGenerator(data);
+    renderPfContentPlan(data);
+    renderPfMoney(data);
+    renderPfSettings(data);
+    updateCostInputsFromPanel();
+    return data;
+  } catch (error) {
+    if (!managerPanelData) {
+      const errors = {
+        pfOverviewQuick: '<div class="pf-empty">Не удалось загрузить сводку. Откройте панель из Telegram-бота.</div>',
+        pfCustomersList: '<div class="pf-empty">Клиенты недоступны. Откройте панель из Telegram-бота.</div>',
+        pfReservationsList: '<div class="pf-empty">Брони недоступны. Откройте панель из Telegram-бота.</div>',
+        pfContentPlanList: '<div class="pf-empty">Календарь недоступен. Откройте панель из Telegram-бота.</div>',
+        pfMoney: '<div class="pf-empty">Деньги недоступны. Откройте панель из Telegram-бота.</div>',
+        pfBotSettings: '<div class="pf-empty">Настройки недоступны.</div>'
+      };
+      Object.entries(errors).forEach(([id, html]) => {
+        const el = document.getElementById(id);
+        if (el) el.innerHTML = html;
+      });
+    }
+    return null;
+  } finally {
+    managerPanelLoading = false;
+  }
+}
+
+function setPfTab(tab, force = false) {
+  const valid = ['overview', 'products', 'customers', 'reservations', 'content', 'money', 'diagnostics'];
+  const next = valid.includes(tab) ? tab : 'overview';
+  managerPanelTab = next;
+
+  document.querySelectorAll('[data-pf-tab]').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.pfTab === next);
+  });
+  document.querySelectorAll('[data-pf-pane]').forEach(pane => {
+    pane.hidden = pane.dataset.pfPane !== next;
+  });
+
+  if (next === 'overview') {
+    loadManagerInbox(force);
+    if (managerPanelData) renderPfOverview(managerPanelData);
+    fetchManagerPanel(force);
+  } else if (next === 'products') {
+    renderEditList();
+    if (managerPanelData) updateCostInputsFromPanel();
+    else fetchManagerPanel(force);
+  } else if (next === 'diagnostics') {
+    if (managerPanelData) renderPfSettings(managerPanelData);
+    else fetchManagerPanel(force);
+    loadDiagnostics(force);
+  } else {
+    if (managerPanelData) {
+      if (next === 'customers') renderPfCustomers(managerPanelData);
+      if (next === 'reservations') renderPfReservations(managerPanelData);
+      if (next === 'content') {
+        renderPfContentGenerator(managerPanelData);
+        renderPfContentPlan(managerPanelData);
+      }
+      if (next === 'money') renderPfMoney(managerPanelData);
+    } else {
+      fetchManagerPanel(force);
+    }
+    fetchManagerPanel(force);
+  }
+}
+
+function initPfTabs() {
+  document.getElementById('pfTabs')?.addEventListener('click', event => {
+    const button = event.target.closest('[data-pf-tab]');
+    if (!button) return;
+    setPfTab(button.dataset.pfTab);
+    playSound('tap');
+    triggerHaptic('selection');
+  });
+
+  document.querySelectorAll('[data-pf-refresh]').forEach(button => {
+    button.addEventListener('click', () => {
+      const tab = managerPanelTab;
+      if (tab === 'diagnostics') {
+        fetchManagerPanel(true);
+        loadDiagnostics(true);
+      } else if (tab === 'overview') {
+        loadManagerInbox(true);
+        fetchManagerPanel(true);
+      } else if (tab === 'products') {
+        fetchManagerPanel(true);
+      } else {
+        fetchManagerPanel(true);
+      }
+      playSound('tap');
+    });
+  });
+
+  const viewEdit = document.getElementById('view-edit');
+  viewEdit?.addEventListener('click', async event => {
+    const copyBtn = event.target.closest('[data-copy-target]');
+    if (copyBtn) {
+      const target = document.getElementById(copyBtn.dataset.copyTarget);
+      const text = target ? (target.value ?? target.textContent ?? '') : '';
+      if (!text) return;
+      try {
+        await copyText(text);
+        showToast('Скопировано', 'success');
+        triggerHaptic('success');
+      } catch (error) {
+        showToast('Не удалось скопировать', 'error');
+      }
+      return;
+    }
+
+    const jumpBtn = event.target.closest('[data-pf-jump]');
+    if (jumpBtn) {
+      setPfTab(jumpBtn.dataset.pfJump);
+      return;
+    }
+
+    const reservationBtn = event.target.closest('[data-reservation-action]');
+    if (reservationBtn) {
+      handlePanelReservationClick(reservationBtn);
+      return;
+    }
+
+    const planDeleteBtn = event.target.closest('[data-plan-delete]');
+    if (planDeleteBtn) {
+      deleteContentPlanItem(planDeleteBtn.dataset.planDelete, planDeleteBtn);
+      return;
+    }
+
+    const contentToPlanBtn = event.target.closest('[data-content-to-plan]');
+    if (contentToPlanBtn) {
+      const product = products.find(item => String(item.id) === String(pfContentProductId));
+      const titleInput = document.getElementById('pfPlanTitle');
+      const textInput = document.getElementById('pfPlanText');
+      const kindInput = document.getElementById('pfPlanKind');
+      if (titleInput && product) titleInput.value = product.title;
+      if (textInput) textInput.value = document.getElementById('pfGenTelegram')?.value || '';
+      if (kindInput) kindInput.value = 'post';
+      document.getElementById('pfPlanDate')?.focus();
+      showToast('Текст перенесён — выберите дату и время', 'success');
+      return;
+    }
+
+    const customerOpen = event.target.closest('[data-pf-customer-open]');
+    if (customerOpen) {
+      const customer = (managerPanelData?.customers || []).find(item => String(item.id) === String(customerOpen.dataset.pfCustomerOpen));
+      if (!customer) return;
+      if (ORDERS_ENDPOINT && !orders.length) await loadOrdersFromServer();
+      openCustomerCard({
+        id: Number(customer.id) || customer.id,
+        first_name: customer.name || '',
+        username: customer.username || ''
+      });
+      return;
+    }
+
+    const costSave = event.target.closest('[data-cost-save]');
+    if (costSave) {
+      saveCostFromMoney(costSave);
+      return;
+    }
+
+    const diagnosticsRefresh = event.target.closest('[data-diagnostics-refresh]');
+    if (diagnosticsRefresh) {
+      loadDiagnostics(true);
+    }
+  });
+
+  viewEdit?.addEventListener('submit', event => {
+    const form = event.target.closest('[data-crm-form]');
+    if (!form) return;
+    event.preventDefault();
+    saveCrmForm(form);
+  });
+
+  viewEdit?.addEventListener('change', event => {
+    const target = event.target;
+    if (target.matches('[data-setting-toggle]')) {
+      savePfSettings();
+      return;
+    }
+    if (target.id === 'pfContentProduct') {
+      pfContentProductId = target.value;
+      renderPfContentTexts();
+      return;
+    }
+    if (target.id === 'pfCalcProduct') {
+      fillPfCalcFromProduct(target.value);
+    }
+  });
+
+  viewEdit?.addEventListener('input', event => {
+    const target = event.target;
+    if (target.id === 'pfContentSource') {
+      renderPfContentTexts();
+      return;
+    }
+    if (['pfCalcCost', 'pfCalcPrice', 'pfCalcMargin'].includes(target.id)) {
+      renderPfCalc();
+      return;
+    }
+    if (target.id === 'pfCustomerSearch') {
+      if (managerPanelData) renderPfCustomers(managerPanelData);
+    }
+  });
+
+  document.getElementById('pfPlanAdd')?.addEventListener('click', addContentPlanItem);
 }
 
 // ============================================================
@@ -5066,6 +6162,7 @@ async function createProductFromForm(button) {
   const price = Math.round(Number(field('price')));
   const oldPrice = Math.max(0, Math.round(Number(field('oldPrice')) || 0));
   const stock = Math.max(0, Math.min(999, Math.round(Number(field('stock')) || 0)));
+  const cost = Math.max(0, Math.min(1000000, Math.round(Number(field('cost')) || 0)));
   const category = String(field('category') || 'accessories');
   const gift = Object.hasOwn(GIFT_LABELS, field('gift')) ? field('gift') : '';
   const desc = String(field('desc') || '').trim().slice(0, 4000);
@@ -5126,6 +6223,7 @@ async function createProductFromForm(button) {
         price,
         oldPrice,
         stock,
+        cost,
         category,
         gift,
         desc,
@@ -5143,6 +6241,7 @@ async function createProductFromForm(button) {
         invalid_title: 'Название: от 2 до 120 символов',
         invalid_price: 'Проверьте цену',
         invalid_old_price: 'Проверьте старую цену',
+        invalid_cost: 'Проверьте закупочную цену',
         images_required: 'Добавьте хотя бы одно фото',
         invalid_image: 'Фото не подходит — выберите JPG, PNG или WebP',
         image_too_large: 'Фото слишком большое — попробуйте другое',
@@ -5154,6 +6253,8 @@ async function createProductFromForm(button) {
     }
 
     const product = normalizeCustomProduct(data.product);
+    product.cost = cost;
+    managerCosts[String(product.id)] = cost;
     products = products.filter(item => String(item.id) !== String(product.id));
     products.push(product);
     pendingProductPhotos = [];
@@ -6233,6 +7334,11 @@ function renderEditList() {
           <input type="number" min="0" max="999" step="1" inputmode="numeric"
                  data-create-field="stock" value="1">
         </label>
+        <label class="edit-field">
+          <span>ЗАКУПКА, ₽</span>
+          <input type="number" min="0" max="1000000" step="1" inputmode="numeric"
+                 data-create-field="cost" value="0">
+        </label>
       </div>
 
       <label class="edit-field edit-field--wide">
@@ -6327,6 +7433,11 @@ function renderEditList() {
             <span>НАЛИЧИЕ, ШТ.</span>
             <input type="number" min="0" max="999" step="1" inputmode="numeric"
                    data-edit-field="stock" value="${stock}">
+          </label>
+          <label class="edit-field">
+            <span>ЗАКУПКА, ₽</span>
+            <input type="number" min="0" max="1000000" step="1" inputmode="numeric"
+                   data-edit-field="cost" value="${Number(managerCosts[String(product.id)] ?? product.cost ?? 0) || 0}">
           </label>
         </div>
 
@@ -6433,6 +7544,7 @@ async function saveProductData(product, payload) {
         invalid_title: 'Название: от 2 до 120 символов',
         invalid_price: 'Проверьте цену',
         invalid_old_price: 'Проверьте старую цену',
+        invalid_cost: 'Проверьте закупочную цену',
         invalid_product: 'Товар не найден',
         invalid_image: 'Фото не подходит — выберите JPG, PNG или WebP',
         image_too_large: 'Фото слишком большое — попробуйте другое',
@@ -6460,6 +7572,7 @@ async function saveProductFromEditCard(button) {
   const priceInput = card.querySelector('[data-edit-field="price"]');
   const oldPriceInput = card.querySelector('[data-edit-field="oldPrice"]');
   const stockInput = card.querySelector('[data-edit-field="stock"]');
+  const costInput = card.querySelector('[data-edit-field="cost"]');
   const descInput = card.querySelector('[data-edit-field="desc"]');
   const categoryInput = card.querySelector('[data-edit-field="category"]');
   const giftInput = card.querySelector('[data-edit-field="gift"]');
@@ -6469,6 +7582,7 @@ async function saveProductFromEditCard(button) {
   const price = Math.round(Number(priceInput?.value));
   const oldPrice = Math.max(0, Math.round(Number(oldPriceInput?.value) || 0));
   const stock = Math.max(0, Math.min(999, Math.round(Number(stockInput?.value) || 0)));
+  const cost = Math.max(0, Math.min(1000000, Math.round(Number(costInput?.value) || 0)));
   const desc = String(descInput?.value || '').trim().slice(0, 4000);
   const category = categoryInput && CATEGORY_LABELS[categoryInput.value] ? categoryInput.value : '';
   const gift = giftInput && Object.hasOwn(GIFT_LABELS, giftInput.value) ? giftInput.value : '';
@@ -6535,6 +7649,7 @@ async function saveProductFromEditCard(button) {
     price,
     oldPrice,
     stock,
+    cost,
     desc,
     category,
     previousStock,
@@ -6555,6 +7670,8 @@ async function saveProductFromEditCard(button) {
   product.price = price;
   product.oldPrice = oldPrice;
   product.stock = stock;
+  product.cost = cost;
+  managerCosts[productId] = cost;
   if (category) product.category = category;
   if (desc) {
     product.desc = desc;
@@ -7647,8 +8764,7 @@ function setView(view) {
 
   if (view === 'favorites') renderFavorites();
   if (view === 'edit') {
-    renderEditList();
-    loadManagerInbox();
+    setPfTab(managerPanelTab);
   }
   if (view === 'home') renderResumeBanner();
   if (view === 'home' && productsLoaded) renderCatalog();
@@ -7671,6 +8787,8 @@ function syncHeaderHeight() {
 // ============================================================
 
 function bindEvents() {
+  initPfTabs();
+
   // Звук
   document.getElementById('soundToggle')?.addEventListener('click', toggleSound);
 
