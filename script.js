@@ -7546,10 +7546,27 @@ function initPwa() {
   updateInstallButton();
 
   if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
+    const hadController = Boolean(navigator.serviceWorker.controller);
+    let reloadingForUpdate = false;
+
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!hadController || reloadingForUpdate) return;
+      reloadingForUpdate = true;
+      location.reload();
+    });
+
     window.addEventListener('load', () => {
-      navigator.serviceWorker.register('./sw.js').catch(error => {
-        console.warn('Service worker не зарегистрирован:', error);
-      });
+      navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' })
+        .then(registration => {
+          const checkForUpdate = () => registration.update().catch(() => {});
+          checkForUpdate();
+          document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible') checkForUpdate();
+          });
+        })
+        .catch(error => {
+          console.warn('Service worker не зарегистрирован:', error);
+        });
     });
   }
 }

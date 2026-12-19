@@ -1,11 +1,11 @@
 /* PF Store service worker: офлайн-оболочка + свежие файлы при сети */
-const CACHE_NAME = 'pf-store-v44';
+const CACHE_NAME = 'pf-store-v45';
 
 const PRECACHE = [
   './',
   './index.html',
-  './style.css',
-  './script.js',
+  './style.css?v=45',
+  './script.js?v=45',
   './products.json',
   './manifest.webmanifest',
   './images/favicon.png',
@@ -17,26 +17,47 @@ const PRECACHE = [
 self.addEventListener('install', event => {
   event.waitUntil(
     caches.open(CACHE_NAME)
-      .then(cache => Promise.allSettled(PRECACHE.map(url => cache.add(url))))
+      .then(cache => Promise.allSettled(
+        PRECACHE.map(url => cache.add(new Request(new URL(url, self.location.href).href, { cache: 'reload' })))
+      ))
       .then(() => self.skipWaiting())
   );
 });
 
 self.addEventListener('activate', event => {
-  event.waitUntil(
-    caches.keys()
-      .then(keys => Promise.all(
-        keys.filter(key => key !== CACHE_NAME).map(key => caches.delete(key))
-      ))
-      .then(() => self.clients.claim())
-  );
+  event.waitUntil((async () => {
+    const keys = await caches.keys();
+    const hadOldCache = keys.some(key => key !== CACHE_NAME);
+
+    await Promise.all(
+      keys.filter(key => key !== CACHE_NAME).map(key => caches.delete(key))
+    );
+    await self.clients.claim();
+
+    // После обновления перезагружаем уже открытые вкладки/окно Telegram:
+    // старый script.js не умеет сам обновиться, а свежий HTML со ссылками ?v=
+    // подтянет актуальные стили и код с первого же показа.
+    if (hadOldCache) {
+      const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      await Promise.all(clients.map(client => {
+        try {
+          return client.navigate(client.url).catch(() => null);
+        } catch (error) {
+          return null;
+        }
+      }));
+    }
+  })());
 });
 
+// Сначала пробуем сеть с проверкой свежести (no-cache обходит HTTP-кеш
+// GitHub Pages, который иначе может 10 минут отдавать старый script.js).
+// Без сети достаём последнюю сохранённую копию из Cache Storage.
 async function networkFirst(request, fallbackUrl) {
   const cache = await caches.open(CACHE_NAME);
 
   try {
-    const response = await fetch(request);
+    const response = await fetch(request, { cache: 'no-cache' });
     if (response && response.ok) cache.put(request, response.clone());
     return response;
   } catch (error) {
@@ -45,39 +66,14 @@ async function networkFirst(request, fallbackUrl) {
     if (fallbackUrl) {
       const fallback = await cache.match(fallbackUrl);
       if (fallback) return fallback;
+      const fallbackNoQuery = await cache.match(fallbackUrl.split('?')[0]);
+      if (fallbackNoQuery) return fallbackNoQuery;
     }
     return new Response('Нет соединения. Откройте PF Store снова, когда появится интернет.', {
       status: 503,
       headers: { 'Content-Type': 'text/plain; charset=utf-8' }
     });
   }
-}
-
-// Отдаём закешированную версию сразу, а свежую кладём в кеш для следующего раза.
-// Так каталог и скрипты не «залипают» после обновления сайта.
-async function staleWhileRevalidate(request) {
-  const cache = await caches.open(CACHE_NAME);
-  const cached = await cache.match(request);
-
-  const network = fetch(request)
-    .then(response => {
-      if (response && response.ok) cache.put(request, response.clone());
-      return response;
-    })
-    .catch(() => null);
-
-  if (cached) {
-    network.catch(() => {});
-    return cached;
-  }
-
-  const response = await network;
-  if (response) return response;
-
-  return new Response('Нет соединения. Откройте PF Store снова, когда появится интернет.', {
-    status: 503,
-    headers: { 'Content-Type': 'text/plain; charset=utf-8' }
-  });
 }
 
 async function cacheFirst(request) {
@@ -115,7 +111,7 @@ self.addEventListener('fetch', event => {
     || /\.(json|webmanifest)$/i.test(url.pathname);
 
   if (isStaticAsset) {
-    event.respondWith(staleWhileRevalidate(request));
+    event.respondWith(networkFirst(request));
     return;
   }
 
