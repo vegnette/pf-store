@@ -1,11 +1,11 @@
 /* PF Store service worker: офлайн-оболочка + свежие файлы при сети */
-const CACHE_NAME = 'pf-store-v47';
+const CACHE_NAME = 'pf-store-v48';
 
 const PRECACHE = [
   './',
   './index.html',
-  './style.css?v=47',
-  './script.js?v=47',
+  './style.css?v=48',
+  './script.js?v=48',
   './products.json',
   './manifest.webmanifest',
   './images/favicon.png',

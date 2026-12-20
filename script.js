@@ -1768,6 +1768,11 @@ function renderUserProfile(user) {
   const profileName = document.getElementById('profileName');
   if (profileName) profileName.textContent = (fullName || user.first_name || 'ПОЛЬЗОВАТЕЛЬ').toUpperCase();
 
+  const sidebarName = document.getElementById('sidebarUserName');
+  if (sidebarName) {
+    sidebarName.textContent = fullName || user.first_name || (user.username ? `@${user.username}` : 'Пользователь');
+  }
+
   const usernameEl = document.getElementById('profileUsername');
   if (usernameEl) {
     if (user.username) {
@@ -1799,12 +1804,17 @@ function flyToCart(source) {
   if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
 
   const cartIcon = document.getElementById('cartIcon');
+  const menuBtn = document.getElementById('menuToggleBtn');
   const image = source.currentSrc || source.src;
-  if (!cartIcon || !image) return;
+  if (!image) return;
 
   const from = source.getBoundingClientRect();
-  const to = cartIcon.getBoundingClientRect();
-  if (!from.width || !from.height) return;
+  let cartRect = cartIcon?.getBoundingClientRect();
+  if (!cartRect || !cartRect.width || cartRect.right <= 0 || cartRect.left >= window.innerWidth) {
+    cartRect = menuBtn?.getBoundingClientRect();
+  }
+  const to = cartRect;
+  if (!to || !to.width || !from.width || !from.height) return;
   if (from.bottom < 0 || from.top > window.innerHeight || from.right < 0 || from.left > window.innerWidth) return;
 
   const clone = document.createElement('img');
@@ -1957,10 +1967,18 @@ function trapModalFocus(event) {
 }
 
 function handleGlobalKeydown(event) {
-  if (event.key === 'Escape' && modalStack.length) {
-    event.preventDefault();
-    closeTopModal();
-    return;
+  if (event.key === 'Escape') {
+    const sidebar = document.getElementById('appSidebar');
+    if (sidebar?.classList.contains('open')) {
+      event.preventDefault();
+      closeSidebar();
+      return;
+    }
+    if (modalStack.length) {
+      event.preventDefault();
+      closeTopModal();
+      return;
+    }
   }
   trapModalFocus(event);
 }
@@ -2018,7 +2036,8 @@ function closeTopModal() {
 function updateBackButton() {
   if (!tg?.BackButton) return;
   try {
-    if (modalStack.length) tg.BackButton.show();
+    const sidebarOpen = document.getElementById('appSidebar')?.classList.contains('open');
+    if (modalStack.length || sidebarOpen) tg.BackButton.show();
     else tg.BackButton.hide();
   } catch (error) {
     // Telegram может не поддерживать BackButton
@@ -2028,7 +2047,14 @@ function updateBackButton() {
 function initBackButton() {
   if (!tg?.BackButton) return;
   try {
-    tg.BackButton.onClick(closeTopModal);
+    tg.BackButton.onClick(() => {
+      const sidebar = document.getElementById('appSidebar');
+      if (sidebar?.classList.contains('open')) {
+        closeSidebar();
+        return;
+      }
+      closeTopModal();
+    });
   } catch (error) {
     // ignore
   }
@@ -2163,6 +2189,17 @@ function applyManagerUI() {
 
   const editTab = document.getElementById('navEditTab');
   if (editTab) editTab.hidden = !isManager;
+
+  const managerSection = document.getElementById('sidebarManagerSection');
+  if (managerSection) managerSection.hidden = !isManager;
+
+  const sidebarRoleSub = document.getElementById('sidebarRoleSub');
+  if (sidebarRoleSub) sidebarRoleSub.textContent = isManager ? 'Панель менеджера' : 'Меню магазина';
+
+  const sidebarUserName = document.getElementById('sidebarUserName');
+  if (sidebarUserName && !currentUser) {
+    sidebarUserName.textContent = isManager ? 'Менеджер' : 'Гость';
+  }
 
   ['navFavoritesTab', 'navCartTab', 'navAboutTab'].forEach(id => {
     const el = document.getElementById(id);
@@ -5503,6 +5540,16 @@ async function fetchManagerPanel(force = false) {
   }
 }
 
+const PF_TAB_LABELS = {
+  overview: 'Обзор',
+  products: 'Товары',
+  customers: 'Клиенты',
+  reservations: 'Брони',
+  content: 'Контент',
+  money: 'Деньги',
+  diagnostics: 'Диагностика'
+};
+
 function setPfTab(tab, force = false) {
   const valid = ['overview', 'products', 'customers', 'reservations', 'content', 'money', 'diagnostics'];
   const next = valid.includes(tab) ? tab : 'overview';
@@ -5511,6 +5558,8 @@ function setPfTab(tab, force = false) {
   document.querySelectorAll('[data-pf-tab]').forEach(btn => {
     btn.classList.toggle('active', btn.dataset.pfTab === next);
   });
+  const currentSection = document.getElementById('pfCurrentSection');
+  if (currentSection) currentSection.textContent = PF_TAB_LABELS[next] || 'Обзор';
   document.querySelectorAll('[data-pf-pane]').forEach(pane => {
     pane.hidden = pane.dataset.pfPane !== next;
   });
@@ -5548,7 +5597,11 @@ function initPfTabs() {
   document.getElementById('pfTabs')?.addEventListener('click', event => {
     const button = event.target.closest('[data-pf-tab]');
     if (!button) return;
-    setPfTab(button.dataset.pfTab);
+    const tab = button.dataset.pfTab;
+    managerPanelTab = tab;
+    closeSidebar();
+    if (currentView !== 'edit') setView('edit');
+    else setPfTab(tab);
     playSound('tap');
     triggerHaptic('selection');
   });
@@ -8978,11 +9031,53 @@ async function promptInstall() {
 // ВИДЫ
 // ============================================================
 
+function openSidebar() {
+  const sidebar = document.getElementById('appSidebar');
+  if (!sidebar || sidebar.classList.contains('open')) return;
+  sidebar.classList.add('open');
+  sidebar.setAttribute('aria-hidden', 'false');
+  document.body.classList.add('sidebar-open');
+  document.getElementById('menuToggleBtn')?.setAttribute('aria-expanded', 'true');
+  updateBackButton();
+  requestAnimationFrame(() => {
+    document.getElementById('sidebarClose')?.focus({ preventScroll: true });
+  });
+}
+
+function closeSidebar() {
+  const sidebar = document.getElementById('appSidebar');
+  if (!sidebar || !sidebar.classList.contains('open')) return;
+  const focusInside = sidebar.contains(document.activeElement);
+  sidebar.classList.remove('open');
+  sidebar.setAttribute('aria-hidden', 'true');
+  document.body.classList.remove('sidebar-open');
+  const toggle = document.getElementById('menuToggleBtn');
+  if (toggle) toggle.setAttribute('aria-expanded', 'false');
+  updateBackButton();
+  if (focusInside) toggle?.focus({ preventScroll: true });
+}
+
+function initSidebar() {
+  document.getElementById('menuToggleBtn')?.addEventListener('click', () => {
+    openSidebar();
+    playSound('tap');
+    triggerHaptic('selection');
+  });
+  document.getElementById('pfOpenSidebarBtn')?.addEventListener('click', () => {
+    openSidebar();
+    playSound('tap');
+    triggerHaptic('selection');
+  });
+  document.getElementById('sidebarClose')?.addEventListener('click', closeSidebar);
+  document.getElementById('sidebarOverlay')?.addEventListener('click', closeSidebar);
+}
+
 function setView(view) {
   if (view === 'edit' && !isManager) return;
   if (isManager && ['favorites', 'about'].includes(view)) return;
   if (!['home', 'about', 'profile', 'favorites', 'edit'].includes(view)) return;
 
+  closeSidebar();
   currentView = view;
   playSound('tap');
   triggerHaptic('selection');
@@ -9024,6 +9119,9 @@ function setView(view) {
     document.getElementById(id)?.classList.remove('active');
   });
   document.getElementById(navMap[view])?.classList.add('active');
+  if (view !== 'edit') {
+    document.querySelectorAll('[data-pf-tab]').forEach(btn => btn.classList.remove('active'));
+  }
 
   if (header) header.classList.remove('hidden');
 
@@ -9052,18 +9150,37 @@ function syncHeaderHeight() {
 // ============================================================
 
 function bindEvents() {
+  initSidebar();
   initPfTabs();
 
   // Звук
   document.getElementById('soundToggle')?.addEventListener('click', toggleSound);
 
-  // Навигация
-  document.getElementById('navHome')?.addEventListener('click', () => setView('home'));
-  document.getElementById('navEditTab')?.addEventListener('click', () => setView('edit'));
-  document.getElementById('navAboutTab')?.addEventListener('click', () => setView('about'));
-  document.getElementById('navProfileTab')?.addEventListener('click', () => setView('profile'));
-  document.getElementById('navFavoritesTab')?.addEventListener('click', openFavorites);
-  document.getElementById('navCartTab')?.addEventListener('click', openCart);
+  // Навигация в боковой панели
+  document.getElementById('navHome')?.addEventListener('click', () => {
+    closeSidebar();
+    setView('home');
+  });
+  document.getElementById('navEditTab')?.addEventListener('click', () => {
+    closeSidebar();
+    setView('edit');
+  });
+  document.getElementById('navAboutTab')?.addEventListener('click', () => {
+    closeSidebar();
+    setView('about');
+  });
+  document.getElementById('navProfileTab')?.addEventListener('click', () => {
+    closeSidebar();
+    setView('profile');
+  });
+  document.getElementById('navFavoritesTab')?.addEventListener('click', () => {
+    closeSidebar();
+    openFavorites();
+  });
+  document.getElementById('navCartTab')?.addEventListener('click', () => {
+    closeSidebar();
+    openCart();
+  });
 
   // «О нас» → категория в каталоге
   document.querySelectorAll('[data-about-cat]').forEach(btn => {
